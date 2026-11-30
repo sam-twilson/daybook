@@ -23,6 +23,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -61,6 +62,10 @@ DATA = Path(os.environ.get("DAYBOOK_DATA") or ROOT / "data")
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DAYBOOK_PORT", "8765"))
 MAX_BODY = 60 * 1024 * 1024  # 60 MB (base64 attachments)
+BACKGROUND = "--background" in sys.argv  # started at sign-in, no window
+STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+STARTUP_LINK = STARTUP_DIR / "Daybook.lnk"
+BACKUP_KEEP_DAYS = 14
 
 DEFAULT_MODEL = "claude-opus-5-5"
 # $ per million tokens (input, output) - used only to show you an estimated cost
@@ -87,6 +92,7 @@ DEFAULT_SETTINGS = {
     "canvas_last_sync": "",
     "canvas_last_result": "",
     "canvas_hidden": [],
+    "backup_cloud": False,
     "canvas_courses": [],
 }
 
@@ -1342,19 +1348,142 @@ def canvas_sync():
     return {"added": added, "updated": updated, "removed": removed, "in_feed": len(events)}
 
 
-def canvas_background_loop():
+# --------------------------------------------------------------------------- this computer: auto-start, backups
+
+def cloud_folder():
+    """Your OneDrive folder, if this computer has one."""
+    for var in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        v = os.environ.get(var)
+        if v and Path(v).is_dir():
+            return Path(v)
+    return None
+
+
+def _ps_quote(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def set_autostart(enabled):
+    if os.name != "nt":
+        raise ValueError("Auto-start is only set up for Windows.")
+    if not enabled:
+        STARTUP_LINK.unlink(missing_ok=True)
+        return
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.exists():
+        raise ValueError("Couldn't find pythonw.exe next to Python. Run start.bat once, then try again.")
+    script = ";".join([
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_quote(STARTUP_LINK)})",
+        f"$s.TargetPath={_ps_quote(pythonw)}",
+        f"$s.Arguments={_ps_quote(chr(34) + str(ROOT / 'server.py') + chr(34) + ' --background --no-browser')}",
+        f"$s.WorkingDirectory={_ps_quote(ROOT)}",
+        f"$s.IconLocation={_ps_quote(str(WEB / 'icons' / 'daybook.ico') + ',0')}",
+        "$s.Description='Daybook planner (runs in the background)'",
+        "$s.WindowStyle=7",
+        "$s.Save()",
+    ])
+    STARTUP_DIR.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                       capture_output=True, text=True, timeout=60,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0 or not STARTUP_LINK.exists():
+        raise ValueError("Windows didn't let Daybook create the startup shortcut: " + (r.stderr or "").strip()[:200])
+
+
+def backups_dir():
+    return DATA / "backups"
+
+
+def backup_now():
+    """Copy your items and settings into data/backups/<date>/ (and optionally OneDrive). Keeps the last 14 days."""
+    today = date.today().isoformat()
+    folder = backups_dir() / today
+    folder.mkdir(parents=True, exist_ok=True)
+    with LOCK, FILE_LOCK:
+        for name in ("items", "settings"):
+            src = _path(name)
+            if src.exists():
+                shutil.copy2(src, folder / src.name)
+        files = DATA / "files"
+        if files.is_dir():
+            shutil.copytree(files, folder / "files", dirs_exist_ok=True)
+    days = sorted(d for d in backups_dir().iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name))
+    for old in days[:-BACKUP_KEEP_DAYS]:
+        shutil.rmtree(old, ignore_errors=True)
+    s = get_settings()
+    cloud = cloud_folder()
+    if s.get("backup_cloud") and cloud:
+        # Only your items go to the cloud copy - never settings.json (API key, Canvas link, passcode).
+        dest = cloud / "Daybook Backups"
+        dest.mkdir(exist_ok=True)
+        if _path("items").exists():
+            shutil.copy2(_path("items"), dest / f"items-{today}.json")
+        olds = sorted(dest.glob("items-*.json"))
+        for old in olds[:-30]:
+            old.unlink(missing_ok=True)
+    with LOCK:
+        s = get_settings()
+        s["last_backup"] = datetime.now().isoformat(timespec="minutes")
+        save("settings", s)
+    return backup_info()
+
+
+def backup_info():
+    d = backups_dir()
+    days = sorted(x.name for x in d.iterdir() if x.is_dir()) if d.is_dir() else []
+    cloud = cloud_folder()
+    return {"last": get_settings().get("last_backup", ""), "count": len(days), "oldest": days[0] if days else "",
+            "folder": str(d), "cloud_available": bool(cloud), "cloud_name": cloud.name if cloud else "",
+            "cloud_enabled": bool(get_settings().get("backup_cloud"))}
+
+
+def system_status():
+    return {"autostart": STARTUP_LINK.exists(), "background": BACKGROUND, "windows": os.name == "nt",
+            "folder": str(ROOT), "log": str(DATA / "daybook.log") if BACKGROUND else "", "backups": backup_info()}
+
+
+def open_folder(path):
+    if os.name == "nt":
+        os.startfile(str(path))  # opens File Explorer on this computer
+
+
+def schedule_stop(respawn=False):
+    def go():
+        time.sleep(0.7)
+        SERVER["restart"] = False
+        SERVER["respawn"] = respawn
+        if SERVER["httpd"]:
+            SERVER["httpd"].shutdown()
+    threading.Thread(target=go, daemon=True).start()
+
+
+def scheduler_loop():
+    """Background jobs: Canvas sync every few hours, daily backup (and later: notifications)."""
+    last_canvas_check = 0.0
     while True:
-        time.sleep(15 * 60)
         try:
-            s = get_settings()
-            if not s.get("canvas_feed_url"):
-                continue
-            last = s.get("canvas_last_sync")
-            if last and datetime.now() - datetime.fromisoformat(last) < timedelta(hours=CANVAS_SYNC_HOURS):
-                continue
-            canvas_sync()
+            if not (backups_dir() / date.today().isoformat()).exists():
+                backup_now()
         except Exception as e:
-            sys.stderr.write(f"[canvas] sync failed: {e}\n")
+            sys.stderr.write(f"[backup] failed: {e}\n")
+        if time.time() - last_canvas_check > 15 * 60:
+            last_canvas_check = time.time()
+            try:
+                st = get_settings()
+                last = st.get("canvas_last_sync")
+                if st.get("canvas_feed_url") and (not last or datetime.now() - datetime.fromisoformat(last) >= timedelta(hours=CANVAS_SYNC_HOURS)):
+                    canvas_sync()
+            except Exception as e:
+                sys.stderr.write(f"[canvas] sync failed: {e}\n")
+        for job in EXTRA_JOBS:
+            try:
+                job()
+            except Exception as e:
+                sys.stderr.write(f"[{getattr(job, '__name__', 'job')}] failed: {e}\n")
+        time.sleep(30)
+
+
+EXTRA_JOBS = []
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -1497,6 +1626,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/phone":
                 self._local_only()
                 return self._json(phone_status())
+            if path == "/api/system":
+                self._local_only()
+                return self._json(system_status())
             if path == "/api/backup":
                 with LOCK:
                     return self._json({"app": "daybook", "version": 1,
@@ -1648,6 +1780,41 @@ class Handler(SimpleHTTPRequestHandler):
                 save("sessions", {})
             return phone_status()
 
+        # ---- this computer
+        if path == "/api/system" and method == "POST":
+            self._local_only()
+            if "autostart" in body:
+                set_autostart(bool(body["autostart"]))
+            if "backup_cloud" in body:
+                with LOCK:
+                    s = get_settings()
+                    s["backup_cloud"] = bool(body["backup_cloud"]) and cloud_folder() is not None
+                    save("settings", s)
+                if s["backup_cloud"]:
+                    backup_now()
+            return system_status()
+        if path == "/api/backup-now" and method == "POST":
+            self._local_only()
+            backup_now()
+            return system_status()
+        if path == "/api/open-folder" and method == "POST":
+            self._local_only()
+            which = body.get("which")
+            target = {"backups": backups_dir(), "app": ROOT,
+                      "cloud": (cloud_folder() / "Daybook Backups") if cloud_folder() else None}.get(which)
+            if not target or not Path(target).exists():
+                raise ValueError("That folder doesn't exist yet.")
+            open_folder(target)
+            return {"ok": True}
+        if path == "/api/quit" and method == "POST":
+            self._local_only()
+            schedule_stop()
+            return {"ok": True}
+        if path == "/api/restart" and method == "POST":
+            self._local_only()
+            schedule_stop(respawn=True)
+            return {"ok": True}
+
         # ---- Canvas
         if path == "/api/canvas" and method == "POST":
             self._local_only()
@@ -1721,27 +1888,46 @@ def banner(host):
             print("  Phone access is ON. On your phone open:")
             for a in addrs:
                 print(f"     http://{a['ip']}:{PORT}/   ({a['label'].split(' (')[0].split(' - ')[0]})")
-    print("  Keep this window open while you use the app.")
-    print("  Close it (or press Ctrl+C) to stop.")
+    if BACKGROUND:
+        print("  Running in the background (no window). Stop it from Settings.")
+    else:
+        print("  Keep this window open while you use the app.")
+        print("  Close it (or press Ctrl+C) to stop.")
     if anthropic is None:
         print("  NOTE: 'anthropic' library missing - AI features off.")
     print("=" * 60, flush=True)
 
 
+def _log_to_file():
+    """In background mode there's no window, so messages go to data/daybook.log."""
+    log = DATA / "daybook.log"
+    try:
+        if log.exists() and log.stat().st_size > 1_000_000:
+            log.replace(DATA / "daybook.old.log")
+        f = open(log, "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = f
+        print(f"\n--- started {datetime.now():%Y-%m-%d %H:%M} ---")
+    except OSError:
+        pass
+
+
 def main():
     DATA.mkdir(exist_ok=True)
+    if BACKGROUND or sys.stdout is None:
+        _log_to_file()
     first = True
+    wait_for_port = "--wait-for-port" in sys.argv
     try:
         while True:
             host = bind_host()
             httpd = None
-            for _ in range(1 if first else 40):
+            for _ in range(40 if (not first or wait_for_port) else 1):
                 try:
                     DaybookServer.exclusive = first
                     httpd = DaybookServer((host, PORT), Handler)
                     break
                 except OSError:
-                    if first:
+                    if first and not wait_for_port:
                         break
                     time.sleep(0.5)
             if httpd is None:
@@ -1758,7 +1944,7 @@ def main():
             if first:
                 if "--no-browser" not in sys.argv:
                     threading.Timer(0.8, lambda: webbrowser.open(f"http://localhost:{PORT}/")).start()
-                threading.Thread(target=canvas_background_loop, daemon=True).start()
+                threading.Thread(target=scheduler_loop, daemon=True).start()
             first = False
             httpd.serve_forever()
             httpd.server_close()
@@ -1767,6 +1953,16 @@ def main():
             print("Switching network mode...", flush=True)
     except KeyboardInterrupt:
         print("\nStopped.")
+        return
+    if SERVER.get("respawn"):
+        # Restart: start a fresh copy in the background (it waits for this one to let go of the port).
+        exe = Path(sys.executable).with_name("pythonw.exe") if os.name == "nt" else Path(sys.executable)
+        exe = exe if exe.exists() else Path(sys.executable)
+        subprocess.Popen([str(exe), str(ROOT / "server.py"), "--background", "--no-browser", "--wait-for-port"],
+                         cwd=str(ROOT), creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        print("Daybook restarted in the background. You can close this window.")
+    else:
+        print("Daybook stopped.")
 
 
 if __name__ == "__main__":

@@ -65,6 +65,11 @@ export function renderSettings() {
 
       ${canvasCard(s)}
 
+      ${s.is_local ? `<div class="card" id="system-card">
+        <h2>💻 This computer</h2>
+        <div class="system-body"><div class="loading"><span class="spinner"></span> Loading…</div></div>
+      </div>` : ''}
+
       <form class="card" data-form="ai">
         <h2>AI (Claude) ${s.ai_ready ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}</h2>
         <p class="muted small">AI reads screenshots, emails, PDFs and messy text, and writes your morning briefing.
@@ -105,7 +110,95 @@ export function renderSettings() {
         <input type="file" hidden data-file="restore" accept=".json,application/json">
       </div>
     </div>`;
-  if (s.is_local) loadPhone();
+  if (s.is_local) { loadPhone(); loadSystem(); }
+}
+
+// ------------------------------------------------------------------ this computer: auto-start, backups, stop
+
+let system = null;
+
+async function loadSystem() {
+  try {
+    system = await api('/api/system');
+    drawSystem();
+  } catch (err) {
+    const body = root.querySelector('.system-body');
+    if (body) body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
+  }
+}
+
+function drawSystem() {
+  const body = root.querySelector('.system-body');
+  if (!body || !system) return;
+  const b = system.backups;
+  const last = b.last ? new Date(b.last).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'not yet';
+  body.innerHTML = `
+    <p>${system.background
+      ? '🟢 Running in the background (no window).'
+      : '🟢 Running in the <b>start.bat</b> window. Closing that window stops Daybook.'}</p>
+
+    ${system.windows ? `
+    <div class="sys-block">
+      <label class="check"><input type="checkbox" data-sys="autostart" ${system.autostart ? 'checked' : ''}>
+        <b>Start Daybook automatically when I sign in to Windows</b></label>
+      <details class="more-help" ${system.autostart ? '' : 'open'}><summary>What this does and what it changes</summary>
+        <ul>
+          <li>Adds a shortcut named <b>Daybook</b> to your Windows <i>Startup</i> folder. Each time you sign in, Daybook starts quietly in the background. No black window, and no need to run start.bat.</li>
+          <li>Your phone, Canvas syncing, backups and notifications then work whenever this computer is on and you're signed in.</li>
+          <li>It uses roughly 40–60 MB of memory and almost no processor time while idle, so sign-in isn't noticeably slower.</li>
+          <li>If phone access is on, Daybook can be reached (with your passcode) over your Wi-Fi or Tailscale whenever the computer is on, not only when you've opened it.</li>
+          <li>The computer still has to be awake. While it's asleep or off, nothing runs (reminders are sent when it wakes up, if still relevant).</li>
+          <li>With no window, you stop or restart it from this card. Messages go to <code>data\\daybook.log</code>.</li>
+          <li>To undo, untick this box. It's also listed in Task Manager → Startup apps (as "pythonw").</li>
+        </ul>
+      </details>
+    </div>` : ''}
+
+    <div class="sys-block">
+      <b>Daily backups</b>
+      <p class="small muted">Every day, Daybook copies your items, settings and attached files into <code>data\\backups\\&lt;date&gt;</code> and keeps the last 14 days.</p>
+      <p class="small">Last backup: <b>${esc(last)}</b> · ${b.count} day${b.count === 1 ? '' : 's'} kept${b.oldest ? ` (since ${esc(b.oldest)})` : ''}</p>
+      ${b.cloud_available ? `
+        <label class="check"><input type="checkbox" data-sys="backup_cloud" ${b.cloud_enabled ? 'checked' : ''}> Also keep a copy of my items in <b>${esc(b.cloud_name)}</b></label>
+        <p class="hint">Protects your planner if this computer breaks or is lost. Only your items go there, never your settings, API key, Canvas link or passcode. This is your school OneDrive, so move the copies somewhere else before you graduate.</p>` : ''}
+      <div class="btn-row">
+        <button class="btn btn-sm" data-a="sys-backup">Back up now</button>
+        <button class="btn btn-sm" data-a="sys-open" data-which="backups">Open backups folder</button>
+        ${b.cloud_enabled ? '<button class="btn btn-sm" data-a="sys-open" data-which="cloud">Open OneDrive copy</button>' : ''}
+      </div>
+      <p class="hint" style="margin-top:.5rem">To restore: <b>Import &amp; export → Restore from backup…</b> and pick <code>items.json</code> from a dated folder.</p>
+    </div>
+
+    <div class="btn-row">
+      ${system.background ? '<button class="btn btn-sm" data-a="sys-restart">↻ Restart Daybook</button>' : ''}
+      <button class="btn btn-sm btn-danger-ghost" data-a="sys-stop">Stop Daybook</button>
+    </div>`;
+}
+
+async function setSystem(patch) {
+  try {
+    system = await api('/api/system', { method: 'POST', body: patch });
+    if ('autostart' in patch) toast(patch.autostart ? 'Daybook will start automatically when you sign in ✓' : 'Auto-start turned off', 'success');
+    if ('backup_cloud' in patch) toast(patch.backup_cloud ? 'Items will also be copied to OneDrive ✓' : 'OneDrive copy turned off', 'success');
+  } catch (err) { toast(err.message, 'error', 7000); }
+  drawSystem();
+}
+
+function showStopped(msg) {
+  document.querySelector('main').innerHTML = `<div class="card empty"><h2>${msg}</h2>
+    <p>Run <b>start.bat</b> (or sign out and back in, if auto-start is on) to start it again.</p></div>`;
+}
+
+async function restartDaybook() {
+  await api('/api/restart', { method: 'POST', body: {} });
+  document.querySelector('main').innerHTML = '<div class="card empty"><div class="loading" style="justify-content:center"><span class="spinner"></span> Restarting Daybook…</div></div>';
+  const until = Date.now() + 40000;
+  await new Promise((r) => setTimeout(r, 2500));
+  while (Date.now() < until) {
+    try { await api('/api/system'); location.reload(); return; } catch { /* not back yet */ }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  showStopped("Daybook didn't come back on its own");
 }
 
 // ------------------------------------------------------------------ Canvas
@@ -347,6 +440,7 @@ async function setHiddenCourses() {
 
 function onChange(e) {
   if (e.target.dataset.course !== undefined) { setHiddenCourses(); return; }
+  if (e.target.dataset.sys) { setSystem({ [e.target.dataset.sys]: e.target.checked }); return; }
   const which = e.target.dataset.file;
   if (!which || !e.target.files.length) return;
   const file = e.target.files[0];
@@ -390,6 +484,19 @@ async function onClick(e) {
       renderSettings();
     }
     if (a === 'test') await testKey();
+    if (a === 'sys-backup') {
+      system = await api('/api/backup-now', { method: 'POST', body: {} });
+      drawSystem();
+      toast('Backed up ✓', 'success');
+    }
+    if (a === 'sys-open') await api('/api/open-folder', { method: 'POST', body: { which: e.target.closest('[data-which]').dataset.which } });
+    if (a === 'sys-restart') await restartDaybook();
+    if (a === 'sys-stop') {
+      if (await confirmDialog("Stop Daybook? Your phone, Canvas syncing and reminders won't work until it's started again.", 'Stop')) {
+        await api('/api/quit', { method: 'POST', body: {} });
+        showStopped('Daybook is stopped');
+      }
+    }
     if (a === 'phone-on') await setPhone(true);
     if (a === 'phone-off') {
       if (await confirmDialog("Turn off phone access? Your phone won't be able to open Daybook until you turn it back on.", 'Turn off')) await setPhone(false);

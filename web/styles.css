@@ -345,6 +345,11 @@ textarea { resize: vertical; }
 .plan-btn { padding: .2rem .5rem; white-space: nowrap; }
 .wk-event.step { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); border: 1px dashed var(--accent); border-left: 3px solid var(--accent); }
 
+.sys-block { background: var(--surface-2); border-radius: 10px; padding: .7rem .8rem; margin: .6rem 0; }
+.sys-block .more-help { margin-bottom: 0; }
+.sys-block .check { align-items: flex-start; display: flex; }
+.sys-block .check input { margin-top: .3rem; }
+
 /* ---------- phone access & canvas */
 .steps { margin: .3rem 0 .9rem; padding-left: 1.2rem; }
 .steps li { margin: .2rem 0; }
