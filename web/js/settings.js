@@ -63,6 +63,12 @@ export function renderSettings() {
           : '<p>You\'re connected from another device. ✓</p><p class="muted small">Phone access is managed on your computer.</p>'}</div>
       </div>
 
+      <div class="card" id="notify-card">
+        <h2>🔔 Phone notifications</h2>
+        <div class="notify-body">${s.is_local ? '<div class="loading"><span class="spinner"></span> Loading…</div>'
+          : `<p>${s.notify_enabled ? 'On ✓ — morning summary and reminders arrive in the ntfy app.' : 'Off.'}</p><p class="muted small">Set these up on your computer.</p>`}</div>
+      </div>
+
       ${canvasCard(s)}
 
       ${s.is_local ? `<div class="card" id="system-card">
@@ -110,7 +116,84 @@ export function renderSettings() {
         <input type="file" hidden data-file="restore" accept=".json,application/json">
       </div>
     </div>`;
-  if (s.is_local) { loadPhone(); loadSystem(); }
+  if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); }
+}
+
+// ------------------------------------------------------------------ phone notifications (ntfy)
+
+let notify = null;
+
+async function loadNotify() {
+  try {
+    notify = await api('/api/notify');
+    drawNotify();
+  } catch (err) {
+    const body = root.querySelector('.notify-body');
+    if (body) body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
+  }
+}
+
+function drawNotify() {
+  const body = root.querySelector('.notify-body');
+  if (!body || !notify) return;
+  const n = notify;
+  root.querySelector('#notify-card h2').innerHTML = `🔔 Phone notifications ${n.notify_enabled ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}`;
+  const about = `
+    <details class="more-help"><summary>How this works and what it shares</summary>
+      <ul>
+        <li>Notifications are delivered by <b>ntfy</b>, a free notification app (iPhone and Android), through its public relay at ntfy.sh. They reach your phone anywhere, even on mobile data.</li>
+        <li>Daybook sends to your own private channel with a long random name. Anyone who knew that name could read the messages, so don't share it. You can switch to a new channel any time.</li>
+        <li>Normal mode includes titles, times and course names (for example "In 45 min: Exam #3 · ISE 4210"). <b>Private mode</b> sends only counts (for example "2 things today, 1 deadline soon"), with no titles.</li>
+        <li>Your computer sends them, so it must be on and Daybook running (turn on auto-start in <i>This computer</i>). If it was asleep, reminders that are still relevant go out when it wakes.</li>
+        <li>Nothing else is sent: no notes, files, API key or Canvas link.</li>
+      </ul>
+    </details>`;
+  if (!n.notify_enabled) {
+    body.innerHTML = `
+      <p>Get a morning summary of your day, a heads-up the evening before tests and deadlines, and a nudge when it's time to start a planned work session.</p>
+      ${about}
+      <button class="btn btn-primary" data-a="notify-on">Set up notifications</button>`;
+    return;
+  }
+  body.innerHTML = `
+    <ol class="steps">
+      <li>Install the free <b>ntfy</b> app:
+        <a href="https://apps.apple.com/app/ntfy/id1625396347" target="_blank" rel="noopener">iPhone</a> ·
+        <a href="https://play.google.com/store/apps/details?id=io.heckel.ntfy" target="_blank" rel="noopener">Android</a>. Allow notifications when it asks.</li>
+      <li>In the app, tap <b>+</b> (Subscribe to topic) and enter this topic name exactly:
+        <div class="topic"><code>${esc(n.notify_topic)}</code> <button class="btn btn-sm" data-a="copy-topic">Copy</button></div>
+        <span class="muted small">Or scan the code with your phone's camera to open it.</span>
+        ${n.qr ? `<div class="qr qr-small">${n.qr}</div>` : ''}</li>
+      <li>Tap <b>Send a test</b> below. It should pop up on your phone within a few seconds.</li>
+    </ol>
+    <div class="btn-row">
+      <button class="btn btn-primary btn-sm" data-a="notify-test" data-what="test">Send a test</button>
+      <button class="btn btn-sm" data-a="notify-test" data-what="morning">Send today's summary now</button>
+      <button class="btn btn-sm" data-a="notify-test" data-what="evening">Send tomorrow's heads-up now</button>
+    </div>
+
+    <div class="sys-block notify-prefs">
+      <label class="check"><input type="checkbox" checked disabled> Morning summary at <input type="time" data-n="morning" value="${esc(n.notify_morning)}"></label>
+      <label class="check"><input type="checkbox" data-n="evening_on" ${n.notify_evening_on ? 'checked' : ''}> Evening heads-up about tomorrow at <input type="time" data-n="evening" value="${esc(n.notify_evening)}"></label>
+      <label class="check"><input type="checkbox" data-n="soon_on" ${n.notify_soon_on ? 'checked' : ''}> 1 hour before tests, appointments and events · 2 hours before timed deadlines</label>
+      <label class="check"><input type="checkbox" data-n="sessions_on" ${n.notify_sessions_on ? 'checked' : ''}> When a planned work session starts</label>
+      <label class="check"><input type="checkbox" data-n="private" ${n.notify_private ? 'checked' : ''}> <b>Private mode</b> — counts only, no titles</label>
+    </div>
+    ${n.click_url ? `<p class="hint">Tapping a notification opens Daybook at ${esc(n.click_url)}.</p>` : '<p class="hint">Tip: turn on Phone access so tapping a notification opens Daybook.</p>'}
+    ${about}
+    <div class="btn-row">
+      <button class="btn btn-sm btn-ghost" data-a="notify-newtopic">Switch to a new private channel</button>
+      <button class="btn btn-sm btn-danger-ghost" data-a="notify-off">Turn off notifications</button>
+    </div>`;
+}
+
+async function setNotify(patch, msg) {
+  try {
+    notify = await api('/api/notify', { method: 'POST', body: patch });
+    if (msg) toast(msg, 'success');
+    await loadAll(); emit('settings');
+  } catch (err) { toast(err.message, 'error'); }
+  drawNotify();
 }
 
 // ------------------------------------------------------------------ this computer: auto-start, backups, stop
@@ -440,6 +523,11 @@ async function setHiddenCourses() {
 
 function onChange(e) {
   if (e.target.dataset.course !== undefined) { setHiddenCourses(); return; }
+  if (e.target.dataset.n) {
+    const k = e.target.dataset.n;
+    setNotify({ [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }, 'Saved');
+    return;
+  }
   if (e.target.dataset.sys) { setSystem({ [e.target.dataset.sys]: e.target.checked }); return; }
   const which = e.target.dataset.file;
   if (!which || !e.target.files.length) return;
@@ -484,6 +572,27 @@ async function onClick(e) {
       renderSettings();
     }
     if (a === 'test') await testKey();
+    if (a === 'notify-on') await setNotify({ enabled: true }, 'Notifications on. Now set up the ntfy app on your phone.');
+    if (a === 'notify-off') {
+      if (await confirmDialog('Turn off phone notifications?', 'Turn off')) await setNotify({ enabled: false }, 'Notifications off');
+    }
+    if (a === 'notify-newtopic') {
+      if (await confirmDialog("Switch to a new private channel? You'll need to subscribe to the new topic name in the ntfy app (and can delete the old one).", 'Switch')) {
+        await setNotify({ new_topic: true }, 'New channel created. Subscribe to it in the ntfy app.');
+      }
+    }
+    if (a === 'copy-topic') {
+      try { await navigator.clipboard.writeText(notify.notify_topic); toast('Copied', 'success', 1500); } catch { toast('Select the topic name and copy it.', 'info'); }
+    }
+    if (a === 'notify-test') {
+      const btn = e.target.closest('button');
+      btn.disabled = true;
+      try {
+        await api('/api/notify/test', { method: 'POST', body: { what: btn.dataset.what } });
+        toast('Sent! Check your phone.', 'success');
+      } catch (err) { toast(err.message, 'error', 7000); }
+      btn.disabled = false;
+    }
     if (a === 'sys-backup') {
       system = await api('/api/backup-now', { method: 'POST', body: {} });
       drawSystem();

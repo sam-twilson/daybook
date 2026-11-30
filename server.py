@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -93,6 +94,15 @@ DEFAULT_SETTINGS = {
     "canvas_last_result": "",
     "canvas_hidden": [],
     "backup_cloud": False,
+    "notify_enabled": False,
+    "notify_topic": "",
+    "notify_server": "https://ntfy.sh",
+    "notify_morning": "07:00",
+    "notify_evening": "19:00",
+    "notify_evening_on": True,
+    "notify_soon_on": True,
+    "notify_sessions_on": True,
+    "notify_private": False,
     "canvas_courses": [],
 }
 
@@ -1483,7 +1493,233 @@ def scheduler_loop():
         time.sleep(30)
 
 
-EXTRA_JOBS = []
+# --------------------------------------------------------------------------- phone notifications (ntfy)
+
+WMO = {0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast", 45: "Fog", 48: "Freezing fog",
+       51: "Light drizzle", 53: "Drizzle", 55: "Heavy drizzle", 56: "Freezing drizzle", 57: "Freezing drizzle",
+       61: "Light rain", 63: "Rain", 65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain",
+       71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow grains", 80: "Showers", 81: "Showers",
+       82: "Heavy showers", 85: "Snow showers", 86: "Heavy snow showers", 95: "Thunderstorms", 96: "Storms with hail", 99: "Storms with hail"}
+SOON_TYPES = ("test", "appointment", "event")
+
+
+def ntfy_send(title, message, priority=3, click=None, settings=None):
+    s = settings or get_settings()
+    topic = s.get("notify_topic")
+    if not topic:
+        raise ValueError("Notifications aren't set up yet.")
+    base = (s.get("notify_server") or "https://ntfy.sh").rstrip("/")
+    payload = {"topic": topic, "title": title[:250], "message": (message or " ")[:3800], "priority": priority}
+    if click:
+        payload["click"] = click
+    req = urllib.request.Request(base + "/", data=json.dumps(payload).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "Daybook/1.0 (personal planner)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
+    except urllib.error.HTTPError as e:
+        raise ValueError(f"The notification service refused the message ({e.code}).")
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ValueError("Couldn't reach the notification service. Check the internet connection.")
+
+
+def open_url():
+    """Link a notification opens: your Daybook, if your phone can reach it."""
+    if not get_settings().get("phone_access") or SERVER.get("host") != "0.0.0.0":
+        return None
+    addrs = network_addresses()
+    tail = [a for a in addrs if a["ip"].startswith("100.")]
+    pick = (tail or addrs or [None])[0]
+    return f"http://{pick['ip']}:{PORT}/" if pick else None
+
+
+def weather_line(day):
+    loc = get_settings().get("location")
+    if not loc:
+        return ""
+    f = get_settings().get("units") != "celsius"
+    q = urllib.parse.urlencode({
+        "latitude": loc["lat"], "longitude": loc["lon"], "timezone": "auto", "start_date": day, "end_date": day,
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+        "temperature_unit": "fahrenheit" if f else "celsius"})
+    try:
+        with urllib.request.urlopen(f"https://api.open-meteo.com/v1/forecast?{q}", timeout=10) as r:
+            d = json.loads(r.read())["daily"]
+        rain = d["precipitation_probability_max"][0] or 0
+        return (f"{round(d['temperature_2m_max'][0])}°/{round(d['temperature_2m_min'][0])}° "
+                f"{WMO.get(d['weather_code'][0], '')}" + (f", {rain}% rain" if rain >= 20 else ""))
+    except Exception:
+        return ""
+
+
+def _t12(hhmm):
+    h, m = map(int, hhmm.split(":"))
+    if (h, m) == (23, 59):
+        return "11:59 PM"
+    return f"{h % 12 or 12}{':%02d' % m if m else ''} {'PM' if h >= 12 else 'AM'}"
+
+
+def _mins(hhmm):
+    h, m = map(int, hhmm.split(":"))
+    return h * 60 + m
+
+
+def _clean_time(t):
+    return t if t and re.fullmatch(HHMM, t) else ""
+
+
+def agenda(items, day):
+    """What's on a given day: calendar items (not done) and planned work sessions."""
+    occ = [{**it, "start_time": _clean_time(it.get("start_time"))} for it in items
+           if occurs_on(it, day) and not it.get("done")]
+    occ.sort(key=lambda it: (bool(it.get("start_time")), it.get("start_time") or ""))
+    sessions = [(it, {**st, "time": _clean_time(st.get("time"))}) for it in items if not it.get("done")
+                for st in (it.get("subtasks") or []) if st.get("date") == day and not st.get("done")]
+    sessions.sort(key=lambda x: x[1].get("time") or "99")
+    return occ, sessions
+
+
+def morning_message(items, day):
+    s = get_settings()
+    occ, sessions = agenda(items, day)
+    d = date.fromisoformat(day)
+    upcoming = sorted([it for it in items if (it.get("repeat") or "none") == "none" and not it.get("done")
+                       and it.get("type") in ("test", "assignment", "project")
+                       and day < it["date"] <= (d + timedelta(days=4)).isoformat()], key=lambda it: it["date"])
+    overdue = [it for it in items if (it.get("repeat") or "none") == "none" and not it.get("done")
+               and it.get("type") in ("assignment", "project", "reminder") and (it.get("end_date") or it["date"]) < day]
+    wx = weather_line(day)
+    title = f"☀️ {d.strftime('%A')}" + (f" · {wx}" if wx else "")
+    has_test = any(it.get("type") == "test" for it in occ)
+    if s.get("notify_private"):
+        bits = [f"{len(occ)} thing{'s' if len(occ) != 1 else ''} today"]
+        if sessions:
+            bits.append(f"{len(sessions)} work session{'s' if len(sessions) != 1 else ''}")
+        if upcoming:
+            bits.append(f"{len(upcoming)} deadline{'s' if len(upcoming) != 1 else ''} soon")
+        if overdue:
+            bits.append(f"{len(overdue)} overdue")
+        return title, ", ".join(bits) + ". Tap to open Daybook.", (4 if has_test else 3)
+    lines = []
+    digest = load("digests", {}).get(day)
+    if digest and digest.get("data", {}).get("headline"):
+        lines.append("✨ " + digest["data"]["headline"])
+    for it in occ[:8]:
+        if it.get("type") in ("assignment", "project"):
+            when = f"Due {_t12(it['start_time'])}" if it.get("start_time") else "Due today"
+        else:
+            when = _t12(it["start_time"]) if it.get("start_time") else "All day"
+        lines.append(f"{when} · {it['title']}" + (" 📝" if it.get("type") == "test" else ""))
+    if len(occ) > 8:
+        lines.append(f"…and {len(occ) - 8} more")
+    for it, st in sessions[:4]:
+        lines.append(f"📖 {_t12(st['time']) if st.get('time') else 'Today'} · {st['title']}"
+                     + (f" ({st['minutes']} min)" if st.get("minutes") else ""))
+    if not occ and not sessions:
+        lines.append("Nothing scheduled today. 🎉")
+    if upcoming:
+        lines.append("Coming up: " + ", ".join(f"{it['title']} {date.fromisoformat(it['date']).strftime('%a')}" for it in upcoming[:4]))
+    if overdue:
+        lines.append(f"⚠️ {len(overdue)} overdue")
+    return title, "\n".join(lines), (4 if has_test else 3)
+
+
+def evening_message(items, day):
+    s = get_settings()
+    tomorrow = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    occ, sessions = agenda(items, tomorrow)
+    important = [it for it in occ if it.get("type") in ("test", "assignment", "project", "appointment")]
+    if not important and not sessions:
+        return None
+    tests = [it for it in important if it.get("type") == "test"]
+    if s.get("notify_private"):
+        txt = f"Tomorrow: {len(important)} thing{'s' if len(important) != 1 else ''} to be ready for" + (
+            " (including a test)" if tests else "") + (f", {len(sessions)} work sessions" if sessions else "") + "."
+        return "🌙 Heads-up for tomorrow", txt, (4 if tests else 3)
+    head = important[0]["title"] if important else sessions[0][1]["title"]
+    more = len(important) + (0 if important else len(sessions)) - 1
+    title = f"🌙 Tomorrow: {head}" + (f" + {more} more" if more > 0 else "")
+    lines = []
+    for it in important:
+        when = _t12(it["start_time"]) if it.get("start_time") else ("due" if it.get("type") in ("assignment", "project") else "all day")
+        lines.append(f"{'📝 ' if it.get('type') == 'test' else ''}{it['title']} — {when}")
+        if it.get("type") == "test" and it.get("resources"):
+            lines.append("   Bring: " + ", ".join(it["resources"][:4]))
+    for it, st in sessions[:4]:
+        lines.append(f"📖 {_t12(st['time']) if st.get('time') else ''} {st['title']}".strip())
+    return title, "\n".join(lines), (4 if tests else 3)
+
+
+def notify_tick(now=None, send=None):
+    """Runs every 30 seconds. Sends anything that's due, once."""
+    s = get_settings()
+    if not s.get("notify_enabled") or not s.get("notify_topic"):
+        return []
+    now = now or datetime.now()
+    send = send or (lambda t, m, p: ntfy_send(t, m, p, click=open_url(), settings=s))
+    day, hhmm, now_m = now.date().isoformat(), now.strftime("%H:%M"), now.hour * 60 + now.minute
+    with LOCK:
+        log = load("notify_log", {})
+        items = load("items", [])
+    cutoff = (now - timedelta(days=3)).isoformat()
+    log = {k: v for k, v in log.items() if v >= cutoff}
+    due = []
+    if s.get("notify_morning") and s["notify_morning"] <= hhmm < "12:00" and f"morning:{day}" not in log:
+        due.append((f"morning:{day}", morning_message(items, day)))
+    if s.get("notify_evening_on") and s.get("notify_evening") and hhmm >= s["notify_evening"] and f"evening:{day}" not in log:
+        due.append((f"evening:{day}", evening_message(items, day)))
+    occ, sessions = agenda(items, day)
+    if s.get("notify_soon_on"):
+        for it in occ:
+            if not it.get("start_time"):
+                continue
+            left = _mins(it["start_time"]) - now_m
+            key = f"soon:{it['id']}:{day}"
+            if it.get("type") in SOON_TYPES and 0 < left <= 60 and key not in log:
+                msg = None if s.get("notify_private") else " · ".join(x for x in (it.get("location"), it.get("category")) if x)
+                title = ("⏰ Starting soon" if s.get("notify_private") else f"⏰ In {left} min: {it['title']}")
+                due.append((key, (title, msg or "Open Daybook for details.", 4 if it.get("type") == "test" else 3)))
+            elif it.get("type") in ("assignment", "project") and 0 < left <= 120 and key not in log:
+                title = "⏳ Something is due soon" if s.get("notify_private") else f"⏳ Due in {left // 60 and f'{left // 60} h ' or ''}{left % 60 and f'{left % 60} min' or ''}".rstrip() + f": {it['title']}"
+                due.append((key, (title, "Don't forget to submit." if not s.get("notify_private") else "Open Daybook for details.", 4)))
+    if s.get("notify_sessions_on"):
+        for it, st in sessions:
+            if not st.get("time"):
+                continue
+            late = now_m - _mins(st["time"])
+            key = f"session:{st['id']}:{day}"
+            if 0 <= late < 10 and key not in log:
+                if s.get("notify_private"):
+                    due.append((key, ("📖 Time for a work session", "Open Daybook to see what's planned.", 3)))
+                else:
+                    body = (st.get("details") or "") + (f"\nFor: {it['title']}" if it.get("title") else "")
+                    due.append((key, (f"📖 Time to work: {st['title']}" + (f" ({st['minutes']} min)" if st.get("minutes") else ""), body.strip(), 3)))
+    sent = []
+    for key, msg in due:
+        if msg:
+            send(*msg)
+            sent.append(msg)
+        log[key] = now.isoformat(timespec="minutes")
+    if due:
+        with LOCK:
+            save("notify_log", log)
+    return sent
+
+
+def notify_status():
+    s = get_settings()
+    base = (s.get("notify_server") or "https://ntfy.sh").rstrip("/")
+    url = f"{base}/{s['notify_topic']}" if s.get("notify_topic") else ""
+    return {k: s.get(k) for k in ("notify_enabled", "notify_topic", "notify_server", "notify_morning", "notify_evening",
+                                  "notify_evening_on", "notify_soon_on", "notify_sessions_on", "notify_private")} | {
+        "subscribe_url": url, "qr": qr_svg(url) if url else "", "click_url": open_url()}
+
+
+def new_topic():
+    return "daybook-" + secrets.token_urlsafe(15).replace("_", "x").replace("-", "y").lower()
+
+
+EXTRA_JOBS = [notify_tick]
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -1629,6 +1865,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/system":
                 self._local_only()
                 return self._json(system_status())
+            if path == "/api/notify":
+                self._local_only()
+                return self._json(notify_status())
             if path == "/api/backup":
                 with LOCK:
                     return self._json({"app": "daybook", "version": 1,
@@ -1814,6 +2053,48 @@ class Handler(SimpleHTTPRequestHandler):
             self._local_only()
             schedule_stop(respawn=True)
             return {"ok": True}
+
+        # ---- phone notifications (computer only)
+        if path == "/api/notify" and method == "POST":
+            self._local_only()
+            with LOCK:
+                s = get_settings()
+                if body.get("enabled") and not s.get("notify_topic"):
+                    s["notify_topic"] = new_topic()
+                if body.get("new_topic"):
+                    s["notify_topic"] = new_topic()
+                for k in ("notify_morning", "notify_evening"):
+                    v = body.get(k.replace("notify_", ""))
+                    if v is not None:
+                        if not re.fullmatch(HHMM, str(v)):
+                            raise ValueError("Pick a valid time.")
+                        s[k] = v
+                for k in ("enabled", "evening_on", "soon_on", "sessions_on", "private"):
+                    if k in body:
+                        s["notify_" + k] = bool(body[k])
+                if "server" in body:
+                    srv = str(body["server"] or "").strip().rstrip("/") or "https://ntfy.sh"
+                    u = urlparse(srv)
+                    if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost"):
+                        raise ValueError("The notification server must use https://")
+                    s["notify_server"] = srv
+                save("settings", s)
+            return notify_status()
+        if path == "/api/notify/test" and method == "POST":
+            self._local_only()
+            what = body.get("what", "test")
+            with LOCK:
+                items = load("items", [])
+            today = date.today().isoformat()
+            if what == "morning":
+                title, msg, prio = morning_message(items, today)
+            elif what == "evening":
+                msg_t = evening_message(items, today)
+                title, msg, prio = msg_t or ("🌙 Tomorrow", "Nothing important tomorrow. 🎉", 3)
+            else:
+                title, msg, prio = "✅ Daybook notifications work!", "You'll get your morning summary and reminders here.", 3
+            ntfy_send(title, msg, prio, click=open_url())
+            return {"ok": True, "title": title, "message": msg}
 
         # ---- Canvas
         if path == "/api/canvas" and method == "POST":

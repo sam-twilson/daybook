@@ -350,6 +350,12 @@ textarea { resize: vertical; }
 .sys-block .check { align-items: flex-start; display: flex; }
 .sys-block .check input { margin-top: .3rem; }
 
+.topic { display: flex; align-items: center; gap: .5rem; margin: .35rem 0; flex-wrap: wrap; }
+.topic code { font-size: 1rem; padding: .25rem .5rem; user-select: all; }
+.qr-small { width: 120px; height: 120px; margin-top: .4rem; }
+.notify-prefs { display: flex; flex-direction: column; gap: .45rem; }
+.notify-prefs input[type="time"] { width: auto; padding: .2rem .4rem; margin-left: .3rem; }
+
 /* ---------- phone access & canvas */
 .steps { margin: .3rem 0 .9rem; padding-left: 1.2rem; }
 .steps li { margin: .2rem 0; }
