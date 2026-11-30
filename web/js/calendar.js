@@ -1,7 +1,7 @@
 // "Calendar" tab: month and week views.
 import {
   state, esc, linkify, ymd, parseYmd, todayYmd, addDays, itemsOn, fmtTime, fmtDateLong, timeLabel, typeBadge,
-  TYPES, MONTHS, DAY_SHORT, toMin, getItem, bringList,
+  TYPES, MONTHS, DAY_SHORT, toMin, getItem, bringList, plusMinutes,
 } from './core.js';
 import { cachedWeather, dailyFor, wxInfo } from './weather.js';
 import { openEditor } from './editor.js';
@@ -153,7 +153,19 @@ function weekGrid() {
       <button class="chip-ev ${it.done ? 'done' : ''}" style="--c:${TYPES[it.type]?.color}" data-open="${it.id}">${esc(it.title)}</button>`).join('')}</div>`).join('');
   const hours = Array.from({ length: 24 }, (_, h) => `<div class="wk-hour"><span>${h === 0 ? '' : fmtTime(`${h}:00`)}</span></div>`).join('');
   const cols = days.map((day) => {
-    const evs = lanes(itemsOn(day).filter((it) => !it.all_day).map((it) => {
+    const sessions = [];
+    for (const parent of state.items) {
+      if (parent.done) continue;
+      for (const st of parent.subtasks || []) {
+        if (st.date === day && st.time && !st.done) {
+          sessions.push({
+            id: parent.id, type: parent.type, title: `📖 ${st.title}`, start_time: st.time,
+            end_time: plusMinutes(st.time, st.minutes || 60), location: `for ${parent.title}`, step: true,
+          });
+        }
+      }
+    }
+    const evs = lanes([...itemsOn(day).filter((it) => !it.all_day), ...sessions].map((it) => {
       const s = toMin(it.start_time);
       let e = toMin(it.end_time);
       if (e === null || e <= s) e = Math.min(s + 60, 24 * 60);
@@ -163,7 +175,7 @@ function weekGrid() {
     return `<div class="wk-col ${day === today ? 'today' : ''}" data-day="${day}">
       ${nowLine}
       ${evs.map(({ it, s, e, col, cols }) => `
-        <button class="wk-event ${it.done ? 'done' : ''}" data-open="${it.id}"
+        <button class="wk-event ${it.done ? 'done' : ''} ${it.step ? 'step' : ''}" data-open="${it.id}"
           style="--c:${TYPES[it.type]?.color};top:${s / 60 * HOUR_PX}px;height:${(e - s) / 60 * HOUR_PX - 2}px;left:calc(${(col / cols) * 100}% + 2px);width:calc(${100 / cols}% - 4px)">
           <b>${esc(it.title)}</b><span>${esc(timeLabel(it))}</span>${it.location ? `<span>${esc(it.location)}</span>` : ''}
         </button>`).join('')}

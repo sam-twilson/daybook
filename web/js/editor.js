@@ -1,7 +1,8 @@
 // Full item editor (modal). Used for new items, existing items, and AI drafts.
 import {
-  TYPES, DAY_SHORT, esc, openModal, blankItem, addItems, updateItem, deleteItem, confirmDialog, toast, parseYmd,
+  TYPES, DAY_SHORT, esc, openModal, blankItem, addItems, updateItem, deleteItem, confirmDialog, toast, parseYmd, PLANNABLE,
 } from './core.js';
+import { openPlanner } from './plan.js';
 
 let uid = 0;
 const tmpId = () => `tmp${Date.now().toString(36)}${uid++}`;
@@ -73,7 +74,18 @@ export function openEditor(item, opts = {}) {
       <label class="field full"><span>Bring / resources <em>(one per line)</em></span>
         <textarea name="resources" rows="3" placeholder="Calculator&#10;Study guide&#10;Photo ID">${esc((it.resources || []).join('\n'))}</textarea></label>
 
-      <div class="field full"><span>Prep steps / checklist</span>
+      ${!isNew && !opts.draft ? `
+      <div class="plan-box">
+        ${it.plan?.understanding ? `
+          <div class="small"><b>✨ What it's asking:</b> ${esc(it.plan.understanding)}</div>
+          ${it.plan.requirements?.length ? `<ul class="req small">${it.plan.requirements.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}` : ''}
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm ${PLANNABLE.includes(it.type) ? 'btn-primary' : ''}" data-a="plan">✨ ${it.plan ? 'Re-plan / add context' : 'Plan it with AI'}</button>
+          ${(it.files || []).length || it.plan_context ? `<span class="muted small">${it.plan_context ? '📝 your notes' : ''}${it.plan_context && (it.files || []).length ? ' · ' : ''}${(it.files || []).length ? `📎 ${it.files.length} file${it.files.length === 1 ? '' : 's'}` : ''} saved</span>` : ''}
+        </div>
+      </div>` : ''}
+
+      <div class="field full"><span>Prep steps / work sessions</span>
         <div class="subtasks"></div>
         <button type="button" class="btn btn-ghost btn-sm" data-a="add-sub">+ Add step</button>
       </div>
@@ -97,6 +109,7 @@ export function openEditor(item, opts = {}) {
         <input type="checkbox" ${s.done ? 'checked' : ''} data-f="done" aria-label="Done">
         <input data-f="title" value="${esc(s.title)}" placeholder="Step">
         <input type="date" data-f="date" value="${esc(s.date)}" aria-label="Do on">
+        <input type="time" data-f="time" value="${esc(s.time || '')}" aria-label="At">
         <button type="button" class="icon-btn" data-a="rm-sub" aria-label="Remove">✕</button>
       </div>`).join('') : '<p class="hint">No steps yet. Break big things into small dated steps and they\'ll show up on your Today page.</p>';
   };
@@ -140,6 +153,7 @@ export function openEditor(item, opts = {}) {
     }
     const a = btn.dataset.a;
     if (a === 'close') close();
+    if (a === 'plan') { close(); openPlanner(it.id); return; }
     if (a === 'add-sub') {
       it.subtasks.push({ _k: tmpId(), title: '', date: '', done: false });
       renderSubs();

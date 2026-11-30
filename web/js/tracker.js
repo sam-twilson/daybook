@@ -1,9 +1,10 @@
 // "Tracker" tab: everything you need to get done, grouped by urgency.
 import {
   state, esc, todayYmd, addDays, diffDays, relDay, fmtDateShort, fmtTime, TYPES, DAY_SHORT, getItem, isRepeating,
-  OVERDUE_TYPES, isPast,
+  OVERDUE_TYPES, isPast, PLANNABLE,
 } from './core.js';
 import { openEditor, toggleDone } from './editor.js';
+import { openPlanner } from './plan.js';
 
 let filterType = localStorage.getItem('daybook.trackType') || 'tasks';
 let query = '';
@@ -140,11 +141,14 @@ function row(it) {
           ${nextStep && !it.done ? ` · next: ${esc(nextStep.title)}` : ''}</div>
         ${pct !== null ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ''}
       </div>
+      ${!it.done && PLANNABLE.includes(it.type) ? `<button class="btn btn-ghost btn-sm plan-btn" data-plan="${it.id}">✨ ${subs.length ? 'Re-plan' : 'Plan'}</button>` : ''}
       <span class="countdown ${!it.done && days <= 1 && days >= 0 ? 'urgent' : ''}">${it.done ? '✓' : days < 0 ? (OVERDUE_TYPES.includes(it.type) ? `${-days}d late` : 'past') : days === 0 ? 'today' : esc(relDay(it.date))}</span>
     </div>`;
 }
 
 function onClick(e) {
+  const plan = e.target.closest('[data-plan]');
+  if (plan) { openPlanner(plan.dataset.plan); return; }
   const open = e.target.closest('[data-open]');
   if (open) {
     const it = getItem(open.dataset.open);

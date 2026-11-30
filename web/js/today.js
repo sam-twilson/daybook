@@ -2,8 +2,9 @@
 import {
   state, api, esc, linkify, todayYmd, addDays, diffDays, fmtDateLong, fmtTime, relDay, nowHHMM, toMin, fmtDuration,
   itemsOn, openTasksBetween, overdueTasks, prepTasksFor, bringList, timeLabel, typeBadge, isRepeating,
-  DEFAULT_BRING, TYPES, getItem, toast, money, TRACKABLE, saveSettings, relDayLower,
+  DEFAULT_BRING, TYPES, getItem, toast, money, TRACKABLE, saveSettings, relDayLower, PLANNABLE, plusMinutes,
 } from './core.js';
+import { openPlanner } from './plan.js';
 import { getWeather, cachedWeather, wxInfo, dailyFor, hourlyFor, weatherTips, weatherForAI, currentPosition } from './weather.js';
 import { openEditor, toggleDone, toggleSubtask } from './editor.js';
 
@@ -43,7 +44,8 @@ function dayData(day) {
   const prep = prepTasksFor(day).filter((p) => day === today || !p.late);
   const dueSoon = openTasksBetween(addDays(day, 1), addDays(day, 7));
   const overdue = day === today ? overdueTasks(today) : [];
-  return { items, prep, dueSoon, overdue, tomorrow: itemsOn(addDays(day, 1)) };
+  const tomorrowSessions = prepTasksFor(addDays(day, 1)).filter((p) => p.sub.date === addDays(day, 1));
+  return { items, prep, dueSoon, overdue, tomorrow: itemsOn(addDays(day, 1)), tomorrowSessions };
 }
 
 function scheduleForAI(d) {
@@ -55,7 +57,10 @@ function scheduleForAI(d) {
   });
   return {
     day_items: d.items.map(brief),
-    prep_tasks_due: d.prep.map((p) => ({ step: p.sub.title, for: p.item.title, planned_for: p.sub.date })),
+    planned_work_sessions: d.prep.map((p) => ({
+      step: p.sub.title, for: p.item.title, planned_for: p.sub.date,
+      at: p.sub.time || undefined, minutes: p.sub.minutes || undefined, details: p.sub.details || undefined,
+    })),
     upcoming_next_7_days: d.dueSoon.map((it) => ({ title: it.title, type: it.type, date: it.date, open_prep_steps: (it.subtasks || []).filter((s) => !s.done).length })),
     overdue: d.overdue.map((it) => ({ title: it.title, type: it.type, was_due: it.date })),
   };
@@ -136,7 +141,7 @@ function draw() {
         </div>
         ${d.prep.length ? `
         <div class="card">
-          <div class="card-head"><h2>Prep steps</h2><span class="muted small">Small steps toward upcoming deadlines</span></div>
+          <div class="card-head"><h2>Your plan${isToday ? ' for today' : ''}</h2><span class="muted small">${planSummary(d.prep)}</span></div>
           <ul class="checklist">${d.prep.map(prepRow).join('')}</ul>
         </div>` : ''}
       </div>
@@ -159,7 +164,8 @@ function draw() {
           ${d.tomorrow.length ? `<ul class="mini-list">${d.tomorrow.map((it) => `
               <li data-open="${it.id}" class="clickable"><span class="dot" style="--c:${TYPES[it.type]?.color}"></span>
                 <span class="mini-time">${esc(timeLabel(it))}</span><span class="mini-title">${esc(it.title)}</span></li>`).join('')}</ul>`
-            : '<div class="empty small">Nothing scheduled yet.</div>'}
+            : (d.tomorrowSessions.length ? '' : '<div class="empty small">Nothing scheduled yet.</div>')}
+          ${d.tomorrowSessions.length ? `<p class="muted small">📖 ${d.tomorrowSessions.length} planned work session${d.tomorrowSessions.length === 1 ? '' : 's'}: ${d.tomorrowSessions.map((p) => esc(p.sub.title) + (p.sub.time ? ` (${fmtTime(p.sub.time)})` : '')).join(', ')}</p>` : ''}
         </div>
       </div>
     </div>`;
@@ -253,12 +259,28 @@ function scheduleRow(it, isToday) {
     </div>`;
 }
 
+function planSummary(prep) {
+  const mins = prep.reduce((a, p) => a + (+p.sub.minutes || 0), 0);
+  return mins ? `about ${Math.round(mins / 6) / 10} h of work` : 'steps toward upcoming deadlines';
+}
+
 function prepRow({ item, sub, late }) {
-  return `<li>
-    <label><input type="checkbox" data-sub="${item.id}:${sub.id}">
-      <span>${esc(sub.title)}</span></label>
-    <span class="muted small">for <button class="linkish" data-open="${item.id}">${esc(item.title)}</button>
-      ${late ? `<span class="warn">· planned ${esc(relDayLower(sub.date))}</span>` : ''}</span>
+  let status = '';
+  if (sub.time && viewDay === todayYmd() && !late) {
+    const now = toMin(nowHHMM()), st = toMin(sub.time), en = st + (+sub.minutes || 60);
+    if (now >= st && now < en) status = '<span class="pill pill-live">now</span>';
+    else if (now < st) status = `<span class="pill">in ${fmtDuration(st - now)}</span>`;
+  }
+  const when = sub.time ? `${fmtTime(sub.time)}${sub.minutes ? '–' + fmtTime(plusMinutes(sub.time, sub.minutes)) : ''}` : (sub.minutes ? `${sub.minutes} min` : '');
+  return `<li class="plan-row">
+    <span class="plan-time">${esc(when)}</span>
+    <div class="plan-main">
+      <label><input type="checkbox" data-sub="${item.id}:${sub.id}">
+        <span>${esc(sub.title)}</span></label> ${status}
+      <div class="muted small">for <button class="linkish" data-open="${item.id}">${esc(item.title)}</button>
+        ${late ? `<span class="warn">· planned ${esc(relDayLower(sub.date))}</span>` : ''}</div>
+      ${sub.details ? `<div class="small plan-details">${esc(sub.details)}</div>` : ''}
+    </div>
   </li>`;
 }
 
@@ -274,6 +296,7 @@ function taskRow(it, overdue = false) {
       ${pct !== null ? ` · ${pct}% prepped` : ''}</div>
       ${pct !== null ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ''}
     </div>
+    ${!overdue && !subs.length && PLANNABLE.includes(it.type) ? `<button class="btn btn-ghost btn-sm plan-btn" data-plan="${it.id}" title="Plan it with AI">✨ Plan</button>` : ''}
     <span class="countdown ${days <= 1 ? 'urgent' : ''}">${overdue ? '!' : days === 0 ? 'today' : `${days}d`}</span>
   </li>`;
 }
@@ -339,6 +362,8 @@ async function onClick(e) {
     loadDigest();
     return;
   }
+  const plan = e.target.closest('[data-plan]');
+  if (plan) { openPlanner(plan.dataset.plan); return; }
   const open = e.target.closest('[data-open]');
   if (open && !e.target.matches('input')) {
     const it = getItem(open.dataset.open);

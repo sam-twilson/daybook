@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -165,6 +166,7 @@ def public_settings():
 
 # --------------------------------------------------------------------------- items
 
+HHMM = r"(?:[01]\d|2[0-3]):[0-5]\d"  # a real 24-hour time, e.g. 09:30 (not 25:99)
 ITEM_TYPES = ["event", "appointment", "class", "test", "assignment", "project", "reminder", "other"]
 TEXT_FIELDS = ["title", "type", "date", "end_date", "start_time", "end_time", "location",
                "category", "description", "priority", "repeat", "repeat_until", "source",
@@ -192,13 +194,28 @@ def clean_item(raw, existing=None):
             title = str(s.get("title", "")).strip()
             if not title:
                 continue
+            t = str(s.get("time") or "").strip()
+            t = "0" + t if len(t) == 4 else t
+            try:
+                minutes = max(0, min(1440, int(s.get("minutes") or 0)))
+            except (TypeError, ValueError):
+                minutes = 0
             subs.append({
-                "id": s.get("id") or uuid.uuid4().hex[:10],
-                "title": title,
-                "date": str(s.get("date") or "").strip(),
+                "id": str(s.get("id") or uuid.uuid4().hex[:10])[:24],
+                "title": title[:200],
+                "date": str(s.get("date") or "").strip() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s.get("date") or "").strip()) else "",
+                "time": t if re.fullmatch(HHMM, t) else "",
+                "minutes": minutes,
+                "details": str(s.get("details") or "").strip()[:800],
                 "done": bool(s.get("done")),
             })
         it["subtasks"] = subs
+    if "plan_context" in raw:
+        it["plan_context"] = str(raw.get("plan_context") or "")[:20000]
+    if "plan" in raw:
+        it["plan"] = clean_plan(raw.get("plan"))
+    if "files" in raw:
+        it["files"] = [m for m in (clean_file_meta(f) for f in (raw.get("files") or [])) if m]
 
     it.setdefault("id", uuid.uuid4().hex)
     it.setdefault("title", "Untitled")
@@ -212,10 +229,10 @@ def clean_item(raw, existing=None):
         if it.get(f) and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", it[f]):
             it[f] = ""
     for f in ("start_time", "end_time"):
-        if it.get(f) and not re.fullmatch(r"\d{1,2}:\d{2}", it[f]):
-            it[f] = ""
-        elif it.get(f) and len(it[f]) == 4:
+        if it.get(f) and len(it[f]) == 4:
             it[f] = "0" + it[f]
+        if it.get(f) and not re.fullmatch(HHMM, it[f]):
+            it[f] = ""
     if not it.get("date"):
         it["date"] = date.today().isoformat()
     if it.get("end_date") and it["end_date"] <= it["date"]:
@@ -234,6 +251,127 @@ def clean_item(raw, existing=None):
     it.setdefault("created_at", now)
     it["updated_at"] = now
     return it
+
+
+def _str_list(v, n=30, length=400):
+    return [str(x).strip()[:length] for x in (v or []) if str(x).strip()][:n] if isinstance(v, list) else []
+
+
+def clean_plan(p):
+    if not isinstance(p, dict):
+        return None
+    try:
+        hours = round(float(p.get("estimated_hours") or 0), 1)
+    except (TypeError, ValueError):
+        hours = 0
+    return {
+        "understanding": str(p.get("understanding") or "")[:3000],
+        "requirements": _str_list(p.get("requirements")),
+        "tips": _str_list(p.get("tips"), 10),
+        "questions": _str_list(p.get("questions"), 10),
+        "estimated_hours": hours,
+        "generated_at": str(p.get("generated_at") or "")[:30],
+    }
+
+
+def clean_file_meta(f):
+    if not isinstance(f, dict) or not re.fullmatch(r"[0-9a-f]{12}", str(f.get("id", ""))):
+        return None
+    ext = str(f.get("ext") or "")
+    return {"id": f["id"], "name": str(f.get("name") or "file")[:120], "type": str(f.get("type") or "")[:80],
+            "size": int(f.get("size") or 0), "ext": ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else ""}
+
+
+# --------------------------------------------------------------------------- files you attach to an item
+
+def item_files_dir(item_id):
+    if not re.fullmatch(r"[\w-]{1,64}", item_id):
+        raise ValueError("Bad item id.")
+    return DATA / "files" / item_id
+
+
+def store_file(item_id, f):
+    raw = base64.b64decode(f.get("data") or "")
+    if len(raw) > 25 * 1024 * 1024:
+        raise ValueError(f"{f.get('name')} is too large (max 25 MB).")
+    fid = uuid.uuid4().hex[:12]
+    ext = os.path.splitext(f.get("name") or "")[1].lower()
+    ext = ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else ""
+    folder = item_files_dir(item_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / (fid + ext)).write_bytes(raw)
+    return {"id": fid, "name": str(f.get("name") or "file")[:120], "type": str(f.get("type") or "")[:80],
+            "size": len(raw), "ext": ext}
+
+
+def stored_file_payload(item_id, meta):
+    path = item_files_dir(item_id) / (meta["id"] + meta.get("ext", ""))
+    if not path.exists():
+        return None
+    return {"name": meta["name"], "type": meta.get("type", ""), "data": base64.b64encode(path.read_bytes()).decode()}
+
+
+# --------------------------------------------------------------------------- recurrence (same rules as the app)
+
+def occurs_on(it, day):
+    rep = it.get("repeat") or "none"
+    if rep != "none":
+        if day < it["date"] or (it.get("repeat_until") and day > it["repeat_until"]):
+            return False
+        d = date.fromisoformat(day)
+        if rep == "daily":
+            return True
+        if rep == "weekly":
+            days = it.get("repeat_days") or [date.fromisoformat(it["date"]).isoweekday() % 7]
+            return d.isoweekday() % 7 in days
+        if rep == "monthly":
+            return d.day == date.fromisoformat(it["date"]).day
+        return False
+    end = it["end_date"] if (it.get("end_date") or "") > it["date"] else it["date"]
+    return it["date"] <= day <= end
+
+
+def _plus_minutes(hhmm, minutes):
+    h, m = map(int, hhmm.split(":"))
+    t = min(h * 60 + m + minutes, 24 * 60 - 1)
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
+def schedule_text(items, start_day, end_day, exclude_id=None):
+    """Plain-text calendar of busy times and deadlines, used so plans fit around your life."""
+    lines = []
+    d = date.fromisoformat(start_day)
+    last = min(date.fromisoformat(end_day), d + timedelta(days=60))
+    while d <= last:
+        ds = d.isoformat()
+        busy, allday, due = [], [], []
+        for it in items:
+            if it.get("id") == exclude_id:
+                continue
+            if occurs_on(it, ds):
+                kind, title = it.get("type"), it.get("title", "")
+                if kind in ("assignment", "project"):
+                    due.append(f"{title} ({it.get('category') or kind})" + (f" at {it['start_time']}" if it.get("start_time") else ""))
+                elif it.get("all_day") or not it.get("start_time"):
+                    (due if kind == "test" else allday).append(title + (" (test)" if kind == "test" else ""))
+                else:
+                    end = it.get("end_time") or _plus_minutes(it["start_time"], 60)
+                    busy.append(f"{it['start_time']}-{end} {title} ({kind})")
+            for st in it.get("subtasks") or []:
+                if st.get("date") == ds and not st.get("done") and not it.get("done"):
+                    if st.get("time"):
+                        busy.append(f"{st['time']}-{_plus_minutes(st['time'], st.get('minutes') or 60)} planned work: {st['title']} (for {it.get('title')})")
+                    else:
+                        allday.append(f"planned work: {st['title']} (for {it.get('title')})")
+        parts = [d.strftime("%a %b %d")]
+        parts.append("busy " + "; ".join(sorted(busy)) if busy else "no fixed commitments")
+        if due:
+            parts.append("DUE/TESTS: " + "; ".join(due))
+        if allday:
+            parts.append("also: " + "; ".join(allday))
+        lines.append(" | ".join(parts))
+        d += timedelta(days=1)
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- file reading
@@ -712,6 +850,139 @@ def make_digest(body):
                 digests.pop(k, None)
             save("digests", digests)
     return {"data": data, "stale": False, "generated_at": gen_at, "usage": usage}
+
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "understanding": _str("2-4 plain sentences: what this assignment/test actually asks for and how it will be judged."),
+        "requirements": {"type": "array", "items": {"type": "string"},
+                         "description": "Concrete deliverables and rubric points to check off (format, length, sections, topics)."},
+        "estimated_hours": {"type": "number", "description": "Realistic total hours of work."},
+        "steps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": _str("Short action, e.g. 'Practice set: queueing problems 1-8'."),
+                    "date": _str("YYYY-MM-DD"),
+                    "start_time": _str("HH:MM 24-hour, placed in a free gap."),
+                    "minutes": {"type": "integer"},
+                    "details": _str("Exactly what to do in this session."),
+                },
+                "required": ["title", "date", "start_time", "minutes", "details"],
+                "additionalProperties": False,
+            },
+        },
+        "resources": {"type": "array", "items": {"type": "string"}, "description": "Materials to have ready."},
+        "tips": {"type": "array", "items": {"type": "string"}},
+        "questions": {"type": "array", "items": {"type": "string"},
+                      "description": "Things worth asking the instructor because the instructions are unclear. Often empty."},
+        "notes_for_user": _str("Warnings (e.g. not enough time left) or assumptions. Empty string if none."),
+    },
+    "required": ["understanding", "requirements", "estimated_hours", "steps", "resources", "tips", "questions", "notes_for_user"],
+    "additionalProperties": False,
+}
+
+PLAN_SYSTEM = """You are a sharp academic coach who turns an assignment, project or test into a realistic work plan that fits the student's real calendar.
+
+Read everything provided: the item, the student's own notes, any attached instructions/rubrics/slides/screenshots, and their calendar.
+- understanding: explain what is really being asked, in plain words, including how it will be graded if that is known.
+- requirements: a checklist of concrete deliverables and rubric points. Only list things supported by the material; do not invent rubric items.
+- estimated_hours: be realistic for a university student, and honor any estimate the student gives.
+- steps: concrete work sessions (usually 30-120 minutes each) that together finish the work.
+  * Schedule each session on a specific date and start_time inside a FREE gap: never overlap a busy time, and stay inside the student's allowed daily window.
+  * Never schedule anything before the current date/time. The first session should be today if a reasonable gap is left today.
+  * Finish the main work at least a day before the deadline when there is time, and keep the last session for review / proofreading / submitting.
+  * Avoid stacking work on days that already have tests or other deadlines; use lighter days.
+  * For tests: spread practice out (spaced repetition, practice problems, a timed practice test near the end), not one cram session.
+  * Respect any daily maximum the student gives.
+  * details: say exactly what to do (which chapters, problems, sections, or deliverable parts).
+- resources: what to have ready (files, notes, software, logins, calculator).
+- tips: 2-4 specific, useful tips. questions: only genuine ambiguities worth asking the instructor.
+- If there is not enough time left, do your best and say so in notes_for_user."""
+
+
+def make_plan(body):
+    iid = str(body.get("item_id") or "")
+    item_files_dir(iid)  # validates the id
+    context = str(body.get("context") or "").strip()[:20000]
+    prefs = body.get("prefs") or {}
+    day_start = prefs.get("day_start") if re.fullmatch(HHMM, str(prefs.get("day_start") or "")) else "08:00"
+    day_end = prefs.get("day_end") if re.fullmatch(HHMM, str(prefs.get("day_end") or "")) else "22:00"
+    try:
+        max_minutes = max(0, int(prefs.get("max_minutes") or 0))
+    except (TypeError, ValueError):
+        max_minutes = 0
+    try:
+        now = datetime.fromisoformat(str(body.get("now")))
+    except (TypeError, ValueError):
+        now = datetime.now()
+
+    with LOCK:
+        items = load("items", [])
+        if not any(x.get("id") == iid for x in items):
+            raise ValueError("That item no longer exists.")
+    new_meta = [store_file(iid, f) for f in (body.get("files") or [])]
+    # Save your notes and files on the item right away, so they're kept even if planning fails.
+    with LOCK:
+        items = load("items", [])
+        idx = next(i for i, x in enumerate(items) if x.get("id") == iid)
+        items[idx] = clean_item({"plan_context": context, "files": (items[idx].get("files") or []) + new_meta}, items[idx])
+        it = items[idx]
+        save("items", items)
+
+    today = now.date().isoformat()
+    due = max(it.get("end_date") or it["date"], today)
+    steps_now = [f"- {'[done] ' if s.get('done') else ''}{s['title']}" + (f" ({s['date']})" if s.get("date") else "")
+                 for s in it.get("subtasks") or []]
+    item_text = "\n".join([
+        f"Title: {it['title']}",
+        f"Type: {it['type']}",
+        f"Course/category: {it.get('category') or '-'}",
+        f"Due/date: {it['date']}" + (f" at {it['start_time']}" if it.get("start_time") else " (no time given)")
+        + (f" through {it['end_date']}" if it.get("end_date") else ""),
+        f"Location: {it.get('location') or '-'}",
+        f"Description from the calendar/Canvas:\n{(it.get('description') or '-')[:8000]}",
+        "Existing steps:\n" + ("\n".join(steps_now) if steps_now else "none"),
+    ])
+    blocks = [{"type": "text", "text":
+               f"Current date and time: {now.strftime('%A, %B %d, %Y %H:%M')}.\n"
+               f"Student's allowed work window each day: {day_start} to {day_end}."
+               + (f" Maximum {max_minutes} minutes of work per day on this." if max_minutes else "")},
+              {"type": "text", "text": "THE ITEM\n" + item_text}]
+    if context:
+        blocks.append({"type": "text", "text": "THE STUDENT'S OWN NOTES ABOUT IT\n" + context})
+    notes = []
+    for meta in it.get("files") or []:
+        payload = stored_file_payload(iid, meta)
+        if not payload:
+            continue
+        try:
+            b, note = file_to_blocks(payload)
+        except Exception as e:
+            b, note = [], f"Couldn't read {meta['name']}: {e}"
+        blocks += b
+        if note:
+            notes.append(note)
+    blocks.append({"type": "text", "text": "THE STUDENT'S CALENDAR FROM TODAY TO THE DUE DATE\n"
+                   + schedule_text(items, today, due, exclude_id=iid)})
+    blocks.append({"type": "text", "text": "Make the plan."})
+
+    data, usage = ask_claude(PLAN_SYSTEM, blocks, PLAN_SCHEMA, effort="medium", max_tokens=16000)
+
+    # Keep sessions sane: inside today..due, valid times, sensible lengths.
+    steps = []
+    for st in data.get("steps") or []:
+        d = st.get("date") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(st.get("date") or "")) else today
+        d = min(max(d, today), due)
+        t = st.get("start_time") if re.fullmatch(HHMM, str(st.get("start_time") or "")) else ""
+        steps.append({"title": str(st.get("title") or "Work session")[:200], "date": d, "start_time": t,
+                      "minutes": max(10, min(480, int(st.get("minutes") or 60))), "details": str(st.get("details") or "")[:800]})
+    data["steps"] = sorted(steps, key=lambda x: (x["date"], x["start_time"] or "99"))
+    if notes:
+        data["notes_for_user"] = "\n".join([data.get("notes_for_user") or ""] + notes).strip()
+    return {"plan": data, "usage": usage, "item": it}
 
 
 def test_key():
@@ -1288,6 +1559,21 @@ class Handler(SimpleHTTPRequestHandler):
                 save("items", [])
                 save("digests", {})
             return {"ok": True}
+        m = re.fullmatch(r"/api/items/([\w-]+)/files/([0-9a-f]{12})", path)
+        if m and method == "DELETE":
+            iid, fid = m.groups()
+            with LOCK:
+                items = load("items", [])
+                idx = next((i for i, x in enumerate(items) if x.get("id") == iid), None)
+                if idx is None:
+                    raise ValueError("That item no longer exists.")
+                metas = items[idx].get("files") or []
+                gone = [f for f in metas if f["id"] == fid]
+                items[idx] = clean_item({"files": [f for f in metas if f["id"] != fid]}, items[idx])
+                save("items", items)
+            for f in gone:
+                (item_files_dir(iid) / (f["id"] + f.get("ext", ""))).unlink(missing_ok=True)
+            return {"item": items[idx]}
         m = re.fullmatch(r"/api/items/([\w-]+)", path)
         if m and method in ("PUT", "DELETE"):
             iid = m.group(1)
@@ -1302,7 +1588,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return {"item": items[idx]}
                 removed = items.pop(idx)
                 save("items", items)
-                return {"deleted": removed["id"]}
+            shutil.rmtree(item_files_dir(iid), ignore_errors=True)
+            return {"deleted": removed["id"]}
         if path == "/api/restore" and method == "POST":
             incoming = body.get("items")
             if not isinstance(incoming, list):
@@ -1407,6 +1694,8 @@ class Handler(SimpleHTTPRequestHandler):
         # ---- AI
         if path == "/api/extract" and method == "POST":
             return extract_items(body)
+        if path == "/api/plan" and method == "POST":
+            return make_plan(body)
         if path == "/api/digest" and method == "POST":
             return make_digest(body)
         return None

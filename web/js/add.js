@@ -36,6 +36,7 @@ export function initAdd(el) {
     if (!files.length) return;
     const inField = e.target.closest?.('input:not([type="file"])');
     if (inField) return;
+    if (document.querySelector('.modal-backdrop')) return; // a window (like Plan it) handles its own pastes
     e.preventDefault();
     if (location.hash !== '#add') location.hash = '#add';
     attachFiles(files);
@@ -87,7 +88,7 @@ function shell() {
 
 // ------------------------------------------------------------------ attachments
 
-function readAsBase64(file) {
+export function readAsBase64(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onload = () => resolve(String(r.result).split(',')[1] || '');
@@ -97,7 +98,7 @@ function readAsBase64(file) {
 }
 
 // Shrink very large screenshots so uploads stay fast and cheap.
-async function maybeShrinkImage(file) {
+export async function maybeShrinkImage(file) {
   if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.size < 1.5 * 1024 * 1024) return file;
   try {
     const bmp = await createImageBitmap(file);

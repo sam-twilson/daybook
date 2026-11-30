@@ -199,7 +199,7 @@ export function prepTasksFor(day) {
       if (!s.done && s.date && s.date <= day) out.push({ item: it, sub: s, late: s.date < day });
     }
   }
-  return out.sort((a, b) => (a.sub.date < b.sub.date ? -1 : 1));
+  return out.sort((a, b) => (a.sub.date + (a.sub.time || '99')).localeCompare(b.sub.date + (b.sub.time || '99')));
 }
 
 export function bringList(it, extra = []) {
@@ -211,6 +211,12 @@ export function bringList(it, extra = []) {
   }
   return out;
 }
+
+export const PLANNABLE = ['test', 'assignment', 'project'];
+export const plusMinutes = (hhmm, mins) => {
+  const t = Math.min(toMin(hhmm) + (+mins || 0), 24 * 60 - 1);
+  return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
+};
 
 export function timeLabel(it) {
   if (it.all_day || !it.start_time) return it.type === 'assignment' || it.type === 'project' ? 'Due' : 'All day';
