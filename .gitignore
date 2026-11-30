@@ -1,0 +1,7 @@
+# Your personal data: items, settings (API key, Canvas link, passcode), backups, uploaded files
+data/
+# Private Python setup (recreated by start.bat)
+.venv/
+__pycache__/
+*.pyc
+*.log

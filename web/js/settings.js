@@ -1,0 +1,483 @@
+// "Settings" tab.
+import { state, api, esc, toast, saveSettings, loadAll, emit, downloadFile, confirmDialog, money, todayYmd, isRepeating } from './core.js';
+import { searchCity, currentPosition } from './weather.js';
+import { attachFiles } from './add.js';
+
+let root = null;
+
+export function initSettings(el) {
+  root = el;
+  root.addEventListener('click', onClick);
+  root.addEventListener('change', onChange);
+  root.addEventListener('submit', onSubmit);
+}
+
+const MODELS = [
+  ['claude-opus-5-5', 'Claude Opus 5.5 — best accuracy (~2–5¢ per screenshot)'],
+  ['claude-sonnet-5-5', 'Claude Sonnet 5.5 — fast & about half the cost'],
+  ['claude-haiku-5-5', 'Claude Haiku 5.5 — cheapest, fine for simple text'],
+];
+
+export function renderSettings() {
+  if (!root) return;
+  const s = state.settings;
+  root.innerHTML = `
+    <div class="page-head"><div><h1>Settings</h1><p class="muted">${s.is_local
+      ? 'Everything is saved on this computer in the <code>data</code> folder.'
+      : '📱 You\'re on your phone. Some settings can only be changed on your computer. <a href="/logout">Sign out of this phone</a>'}</p></div></div>
+
+    <div class="settings-grid">
+      <form class="card" data-form="profile">
+        <h2>You</h2>
+        <label class="field"><span>Your first name (for the greeting)</span>
+          <input name="name" value="${esc(s.name)}" placeholder="e.g. Sam"></label>
+        <div class="row">
+          <label class="field"><span>Temperature</span>
+            <select name="units">
+              <option value="fahrenheit" ${s.units !== 'celsius' ? 'selected' : ''}>°F (Fahrenheit)</option>
+              <option value="celsius" ${s.units === 'celsius' ? 'selected' : ''}>°C (Celsius)</option>
+            </select></label>
+          <label class="field"><span>Week starts on</span>
+            <select name="week_starts_monday">
+              <option value="0" ${!s.week_starts_monday ? 'selected' : ''}>Sunday</option>
+              <option value="1" ${s.week_starts_monday ? 'selected' : ''}>Monday</option>
+            </select></label>
+        </div>
+        <button class="btn btn-primary" type="submit">Save</button>
+      </form>
+
+      <div class="card">
+        <h2>Location (for weather)</h2>
+        <p>${s.location ? `Current: <b>${esc(s.location.name)}</b> <span class="muted small">(${s.location.lat}, ${s.location.lon})</span>` : '<span class="muted">Not set yet.</span>'}</p>
+        <form class="row" data-form="city">
+          <label class="field grow"><span>Search for your city or town</span><input name="city" placeholder="e.g. Austin"></label>
+          <button class="btn" type="submit">Search</button>
+        </form>
+        <div class="city-results"></div>
+        <button class="btn btn-ghost" data-a="locate">📍 Use my current location instead</button>
+      </div>
+
+      <div class="card" id="phone-card">
+        <h2>📱 Phone access</h2>
+        <div class="phone-body">${s.is_local ? '<div class="loading"><span class="spinner"></span> Loading…</div>'
+          : '<p>You\'re connected from another device. ✓</p><p class="muted small">Phone access is managed on your computer.</p>'}</div>
+      </div>
+
+      ${canvasCard(s)}
+
+      <form class="card" data-form="ai">
+        <h2>AI (Claude) ${s.ai_ready ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}</h2>
+        <p class="muted small">AI reads screenshots, emails, PDFs and messy text, and writes your morning briefing.
+          It uses your own Anthropic API key (pay-as-you-go). Everything else in the app works without it.</p>
+        ${!s.ai_library ? '<div class="notice">The Claude library isn\'t installed. Close the app and run <b>start.bat</b> again — it installs it automatically.</div>' : ''}
+        ${s.is_local ? `<label class="field"><span>Anthropic API key ${s.has_api_key ? `<em>(saved: ${esc(s.api_key_hint)})</em>` : s.env_api_key ? '<em>(using ANTHROPIC_API_KEY from your system)</em>' : ''}</span>
+          <input name="api_key" type="password" autocomplete="off" placeholder="${s.has_api_key ? 'Paste a new key to replace it' : 'sk-ant-…'}"></label>
+        <p class="hint">Get one at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com → API keys</a> (you'll need to add a few dollars of credit). The key is stored only in <code>data/settings.json</code> on this computer.</p>`
+          : `<p class="small">API key: ${s.has_api_key || s.env_api_key ? 'saved on your computer ✓' : 'not set — add it on your computer.'}</p>`}
+        <label class="field"><span>Model</span>
+          <select name="model">${MODELS.map(([v, l]) => `<option value="${v}" ${s.model === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="check"><input type="checkbox" name="auto_briefing" ${s.auto_briefing ? 'checked' : ''}> Write my briefing automatically when I open the app each day (about 1–3¢/day)</label>
+        <div class="btn-row">
+          <button class="btn btn-primary" type="submit">Save</button>
+          <button class="btn" type="button" data-a="test" ${s.ai_ready ? '' : 'disabled'}>Test connection</button>
+          ${s.has_api_key && s.is_local ? '<button class="btn btn-danger-ghost" type="button" data-a="remove-key">Remove key</button>' : ''}
+        </div>
+      </form>
+
+      <div class="card">
+        <h2>Import & export</h2>
+        <div class="stack">
+          <div><b>Bring in another calendar</b>
+            <p class="muted small">Export a .ics file from Google Calendar, Outlook, Canvas, Blackboard, etc. and import it here.</p>
+            <button class="btn" data-a="import-ics">Import .ics file…</button></div>
+          <div><b>Send your Daybook to another calendar</b>
+            <p class="muted small">Download a .ics file you can import into Google Calendar, Apple Calendar or Outlook.</p>
+            <button class="btn" data-a="export-ics">Export .ics</button></div>
+          <div><b>Backup</b>
+            <p class="muted small">Save everything to one file, or restore from a backup.</p>
+            <div class="btn-row"><button class="btn" data-a="backup">Download backup</button>
+            <button class="btn" data-a="restore">Restore from backup…</button></div></div>
+          <div><b>Start over</b>
+            <p class="muted small">Removes every item (a backup copy is saved in the data folder first).</p>
+            <button class="btn btn-danger-ghost" data-a="wipe">Delete all items</button></div>
+        </div>
+        <input type="file" hidden data-file="ics" accept=".ics,text/calendar">
+        <input type="file" hidden data-file="restore" accept=".json,application/json">
+      </div>
+    </div>`;
+  if (s.is_local) loadPhone();
+}
+
+// ------------------------------------------------------------------ Canvas
+
+function canvasCard(s) {
+  const last = s.canvas_last_sync ? new Date(s.canvas_last_sync).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : 'never';
+  if (s.canvas_connected) {
+    return `<div class="card" id="canvas-card">
+      <h2>🎓 Canvas <span class="pill pill-live">Connected</span></h2>
+      <p>Your Canvas assignments, quizzes and due dates come in automatically from <b>${esc(s.canvas_feed_hint)}</b>.
+        Daybook checks for changes every 3 hours and whenever you open it.</p>
+      <p class="muted small">Last sync: ${esc(last)}${s.canvas_last_result ? ` — ${esc(s.canvas_last_result)}` : ''}</p>
+      <p class="hint">Your checkmarks, prep steps and bring-lists are kept when Canvas changes a due date.</p>
+      ${s.canvas_courses?.length ? `
+      <div class="course-toggles">
+        <div class="small"><b>Show these Canvas calendars</b> <span class="muted">(untick to hide one, like club or office calendars)</span></div>
+        ${s.canvas_courses.map((c) => `<label class="check"><input type="checkbox" data-course="${esc(c)}" ${(s.canvas_hidden || []).includes(c) ? '' : 'checked'}> ${esc(c)}</label>`).join('')}
+      </div>` : ''}
+      <div class="btn-row">
+        <button class="btn btn-primary" data-a="canvas-sync">↻ Sync now</button>
+        ${s.is_local ? '<button class="btn btn-danger-ghost" data-a="canvas-disconnect">Disconnect</button>' : ''}
+      </div>
+    </div>`;
+  }
+  if (!s.is_local) {
+    return `<div class="card" id="canvas-card"><h2>🎓 Canvas</h2>
+      <p class="muted">Connect Canvas from Settings on your computer.</p></div>`;
+  }
+  return `<form class="card" id="canvas-card" data-form="canvas">
+    <h2>🎓 Canvas</h2>
+    <p>Pull in every assignment, quiz and due date from Canvas and keep them updated automatically. No AI needed.</p>
+    <ol class="steps">
+      <li>Log in to Canvas in your web browser (on a computer).</li>
+      <li>Click <b>Calendar</b> in the left menu.</li>
+      <li>At the bottom of the right-hand column, click <b>Calendar Feed</b>.</li>
+      <li>Copy the link it shows and paste it below.</li>
+    </ol>
+    <label class="field"><span>Canvas Calendar Feed link</span>
+      <input name="url" autocomplete="off" placeholder="https://yourschool.instructure.com/feeds/calendars/user_….ics"></label>
+    <p class="hint">Treat this link like a password: anyone with it can see your Canvas calendar. It's stored only on this computer.</p>
+    <button class="btn btn-primary" type="submit">Connect Canvas</button>
+  </form>`;
+}
+
+async function canvasSync(btn) {
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Syncing…'; }
+  try {
+    const r = await api('/api/canvas/sync', { method: 'POST', body: {} });
+    await loadAll(); emit(); emit('settings');
+    toast(r.added || r.updated || r.removed ? `Canvas: ${r.added} new, ${r.updated} updated${r.removed ? `, ${r.removed} removed` : ''}` : 'Canvas is up to date ✓', 'success');
+  } catch (err) { toast(err.message, 'error', 7000); }
+  renderSettings();
+}
+
+// ------------------------------------------------------------------ phone access
+
+let phone = null;
+
+async function loadPhone() {
+  try {
+    phone = await api('/api/phone');
+    drawPhone();
+  } catch (err) {
+    const body = root.querySelector('.phone-body');
+    if (body) body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
+  }
+}
+
+function drawPhone(switching = false) {
+  const body = root.querySelector('.phone-body');
+  if (!body || !phone) return;
+  const p = phone;
+  root.querySelector('#phone-card h2').innerHTML =
+    `📱 Phone access ${p.enabled ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}`;
+  if (switching) {
+    body.innerHTML = '<div class="loading"><span class="spinner"></span> Switching… If Windows asks whether to allow Python on your network, click <b>Allow</b>.</div>';
+    return;
+  }
+  const passForm = `
+    <form data-form="passcode" class="row">
+      <label class="field grow"><span>${p.has_passcode ? 'Change passcode' : 'Choose a passcode (at least 6 characters)'}</span>
+        <input name="passcode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${p.has_passcode ? 'New passcode' : 'Something you will remember'}"></label>
+      <button class="btn" type="submit">${p.has_passcode ? 'Change' : 'Save passcode'}</button>
+    </form>`;
+  if (!p.enabled) {
+    body.innerHTML = `
+      <p>Open Daybook on your phone. Your computer needs to be on, with Daybook running.</p>
+      ${p.has_passcode ? '<p class="small">Passcode is set ✓</p>' : ''}
+      ${passForm}
+      <button class="btn btn-primary" data-a="phone-on" ${p.has_passcode ? '' : 'disabled'}>Turn on phone access</button>
+      ${p.has_passcode ? '' : '<p class="hint" style="margin-top:.5rem">Set a passcode first, so only you can get in.</p>'}`;
+    return;
+  }
+  const addrs = p.addresses.length ? p.addresses.map((a, i) => `
+      <div class="addr ${i ? 'addr-alt' : ''}">
+        ${a.qr ? `<div class="qr">${a.qr}</div>` : ''}
+        <div>
+          <div class="small muted">${esc(a.label)}</div>
+          <div class="addr-url">${esc(a.url)}</div>
+        </div>
+      </div>`).join('')
+    : '<p class="error-text">Couldn\'t find this computer\'s network address. Is it connected to Wi-Fi?</p>';
+  body.innerHTML = `
+    <ol class="steps">
+      <li>Connect your phone to the <b>same Wi-Fi</b> as this computer.</li>
+      <li>Point your phone's camera at the code (or type the address into Safari or Chrome).</li>
+      <li>Enter your passcode.</li>
+      <li>Put it on your home screen. iPhone: Share → <b>Add to Home Screen</b>. Android: ⋮ menu → <b>Add to Home screen</b>.</li>
+    </ol>
+    <div class="addrs">${addrs}</div>
+    <details class="more-help"><summary>Phone won't connect?</summary>
+      <ul>
+        <li>Make sure the phone is on the same Wi-Fi (not mobile data).</li>
+        <li>Windows may be blocking it. Open <b>Windows Security → Firewall &amp; network protection → Allow an app through firewall</b>, find <b>Python</b>, and tick <b>Private</b>.</li>
+        <li>Your Wi-Fi must be a <b>Private network</b> in Windows (Settings → Network &amp; internet → Wi-Fi → your network).</li>
+        <li>School and public Wi-Fi often block devices from reaching each other. Use Tailscale (below) instead.</li>
+      </ul>
+    </details>
+    <details class="more-help"><summary>Use it away from home (school, mobile data)</summary>
+      <p class="small">Install the free <b>Tailscale</b> app on this computer and on your phone, and sign in to the same account on both.
+        A "Tailscale" address will then appear above. It works from anywhere and is encrypted. Your computer still needs to be on.</p>
+    </details>
+    ${passForm}
+    <div class="btn-row">
+      <button class="btn btn-danger-ghost" data-a="phone-off">Turn off phone access</button>
+      ${p.phones_signed_in ? `<button class="btn btn-ghost" data-a="phone-signout">Sign out all phones (${p.phones_signed_in})</button>` : ''}
+    </div>`;
+}
+
+const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+
+async function setPhone(enabled) {
+  try {
+    phone = await api('/api/phone', { method: 'POST', body: { enabled } });
+    if (phone.restarting) {
+      drawPhone(true);
+      // Daybook is re-opening itself on the network. Wait until it's back.
+      const until = Date.now() + 40000;
+      await pause(1500);
+      while (Date.now() < until) {
+        try {
+          phone = await api('/api/phone');
+          if (phone.listening_all === enabled) break;
+        } catch { /* still restarting */ }
+        await pause(1000);
+      }
+      if (enabled && !phone.listening_all) {
+        toast("Couldn't open the network connection. Close Daybook and run start.bat again.", 'error', 8000);
+      }
+    }
+    toast(enabled ? 'Phone access is on 📱' : 'Phone access is off', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  drawPhone();
+}
+
+async function onSubmit(e) {
+  e.preventDefault();
+  const form = e.target;
+  const kind = form.dataset.form;
+  try {
+    if (kind === 'profile') {
+      await saveSettings({
+        name: form.elements.namedItem('name').value.trim(), units: form.units.value,
+        week_starts_monday: form.week_starts_monday.value === '1',
+      });
+      localStorage.removeItem('daybook.weather');
+      toast('Saved', 'success');
+      renderSettings();
+    }
+    if (kind === 'ai') {
+      const patch = { model: form.model.value, auto_briefing: form.auto_briefing.checked };
+      const key = form.api_key.value.trim();
+      if (key) {
+        if (!key.startsWith('sk-ant-')) return toast("That doesn't look like an Anthropic API key (they start with sk-ant-).", 'error');
+        patch.api_key = key;
+      }
+      await saveSettings(patch);
+      renderSettings();
+      if (key) await testKey(); else toast('Saved', 'success');
+    }
+    if (kind === 'passcode') {
+      const code = form.passcode.value.trim();
+      if (code.length < 6) return toast('Use at least 6 characters.', 'error');
+      phone = await api('/api/phone', { method: 'POST', body: { passcode: code } });
+      toast(phone.enabled ? 'Passcode changed. Phones will need to sign in again.' : 'Passcode saved ✓', 'success');
+      drawPhone();
+    }
+    if (kind === 'canvas') {
+      const btn = form.querySelector('button[type="submit"]');
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Connecting…';
+      try {
+        const r = await api('/api/canvas', { method: 'POST', body: { url: form.url.value.trim() } });
+        await loadAll(); emit(); emit('settings');
+        toast(`Canvas connected ✓ ${r.added} item${r.added === 1 ? '' : 's'} added`, 'success', 5000);
+        renderSettings();
+      } catch (err) {
+        btn.disabled = false; btn.textContent = 'Connect Canvas';
+        throw err;
+      }
+    }
+    if (kind === 'city') {
+      const q = form.city.value.trim();
+      if (!q) return;
+      const box = root.querySelector('.city-results');
+      box.innerHTML = '<div class="loading"><span class="spinner"></span> Searching…</div>';
+      const results = await searchCity(q);
+      box.innerHTML = results.length
+        ? results.map((r, i) => `<button class="city" data-city="${i}">${esc(r.name)}</button>`).join('')
+        : '<p class="muted small">No matches. Try just the city name.</p>';
+      box._results = results;
+    }
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function testKey() {
+  const btn = root.querySelector('[data-a="test"]');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Testing…'; }
+  try {
+    const r = await api('/api/test-key', { method: 'POST', body: {} });
+    toast(`Connected to Claude ✓ (test cost ${money(r.usage.est_cost_usd)})`, 'success');
+  } catch (err) {
+    toast(err.message, 'error', 8000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Test connection'; }
+  }
+}
+
+async function setHiddenCourses() {
+  const boxes = [...root.querySelectorAll('[data-course]')];
+  boxes.forEach((b) => { b.disabled = true; });
+  const hidden = boxes.filter((b) => !b.checked).map((b) => b.dataset.course);
+  try {
+    const r = await api('/api/canvas/courses', { method: 'POST', body: { hidden } });
+    await loadAll(); emit(); emit('settings');
+    toast(`Updated: ${r.added} added, ${r.removed} hidden`, 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  renderSettings();
+}
+
+function onChange(e) {
+  if (e.target.dataset.course !== undefined) { setHiddenCourses(); return; }
+  const which = e.target.dataset.file;
+  if (!which || !e.target.files.length) return;
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (which === 'ics') {
+    location.hash = '#add';
+    attachFiles([file]).then(() => toast('Calendar file attached — press Understand to review it.', 'info'));
+  }
+  if (which === 'restore') restore(file);
+}
+
+async function restore(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    const items = Array.isArray(data) ? data : data.items;
+    if (!(await confirmDialog(`Restore ${items?.length ?? 0} items from this backup? Items with the same ID will be overwritten.`, 'Restore'))) return;
+    const r = await api('/api/restore', { method: 'POST', body: { items } });
+    await loadAll(); emit();
+    toast(`Restored ${r.count} items`, 'success');
+  } catch (err) { toast(err.message || "Couldn't read that file.", 'error'); }
+}
+
+async function onClick(e) {
+  const city = e.target.closest('[data-city]');
+  if (city) {
+    const loc = root.querySelector('.city-results')._results[+city.dataset.city];
+    await saveSettings({ location: loc });
+    localStorage.removeItem('daybook.weather');
+    toast(`Weather location set to ${loc.name}`, 'success');
+    renderSettings();
+    return;
+  }
+  const a = e.target.closest('[data-a]')?.dataset.a;
+  if (!a) return;
+  try {
+    if (a === 'locate') {
+      const loc = await currentPosition();
+      await saveSettings({ location: loc });
+      localStorage.removeItem('daybook.weather');
+      toast('Using your current location for weather', 'success');
+      renderSettings();
+    }
+    if (a === 'test') await testKey();
+    if (a === 'phone-on') await setPhone(true);
+    if (a === 'phone-off') {
+      if (await confirmDialog("Turn off phone access? Your phone won't be able to open Daybook until you turn it back on.", 'Turn off')) await setPhone(false);
+    }
+    if (a === 'phone-signout') {
+      if (await confirmDialog("Sign out every phone? They'll need the passcode again.", 'Sign out')) {
+        phone = await api('/api/phone/signout-all', { method: 'POST', body: {} });
+        drawPhone();
+        toast('All phones signed out', 'success');
+      }
+    }
+    if (a === 'canvas-sync') await canvasSync(e.target.closest('button'));
+    if (a === 'canvas-disconnect') {
+      if (await confirmDialog('Disconnect Canvas? Items already brought in stay in your Daybook.', 'Disconnect')) {
+        await api('/api/canvas/disconnect', { method: 'POST', body: {} });
+        await loadAll(); emit('settings');
+        toast('Canvas disconnected', 'success');
+        renderSettings();
+      }
+    }
+    if (a === 'remove-key') {
+      if (await confirmDialog('Remove your saved API key? AI features will turn off.', 'Remove')) {
+        await saveSettings({ api_key: '' });
+        renderSettings();
+      }
+    }
+    if (a === 'import-ics') root.querySelector('[data-file="ics"]').click();
+    if (a === 'restore') root.querySelector('[data-file="restore"]').click();
+    if (a === 'backup') {
+      const data = await api('/api/backup');
+      downloadFile(`daybook-backup-${todayYmd()}.json`, JSON.stringify(data, null, 2));
+    }
+    if (a === 'export-ics') {
+      downloadFile(`daybook-${todayYmd()}.ics`, toICS(state.items), 'text/calendar');
+    }
+    if (a === 'wipe') {
+      if (await confirmDialog(`Delete all ${state.items.length} items? A backup copy is kept in the data folder.`, 'Delete everything')) {
+        await api('/api/items/delete-all', { method: 'POST', body: {} });
+        await loadAll(); emit();
+        toast('All items deleted', 'success');
+      }
+    }
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+// ------------------------------------------------------------------ .ics export
+
+function icsEsc(s) {
+  return String(s || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+}
+function fold(line) {
+  const out = [];
+  while (line.length > 74) { out.push(line.slice(0, 74)); line = ' ' + line.slice(74); }
+  out.push(line);
+  return out.join('\r\n');
+}
+const d8 = (s) => s.replace(/-/g, '');
+const t6 = (s) => s.replace(':', '') + '00';
+const ICS_DAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+function toICS(items) {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Daybook//Planner//EN', 'CALSCALE:GREGORIAN'];
+  for (const it of items) {
+    lines.push('BEGIN:VEVENT', `UID:${it.id}@daybook`, `DTSTAMP:${stamp}`);
+    if (it.all_day || !it.start_time) {
+      const last = it.end_date || it.date;
+      const end = new Date(+last.slice(0, 4), +last.slice(5, 7) - 1, +last.slice(8, 10) + 1);
+      const endStr = `${end.getFullYear()}${String(end.getMonth() + 1).padStart(2, '0')}${String(end.getDate()).padStart(2, '0')}`;
+      lines.push(`DTSTART;VALUE=DATE:${d8(it.date)}`, `DTEND;VALUE=DATE:${endStr}`);
+    } else {
+      lines.push(`DTSTART:${d8(it.date)}T${t6(it.start_time)}`);
+      if (it.end_time || it.end_date) lines.push(`DTEND:${d8(it.end_date || it.date)}T${t6(it.end_time || it.start_time)}`);
+    }
+    if (isRepeating(it)) {
+      let rule = `RRULE:FREQ=${it.repeat.toUpperCase()}`;
+      if (it.repeat === 'weekly' && it.repeat_days?.length) rule += `;BYDAY=${it.repeat_days.map((d) => ICS_DAYS[d]).join(',')}`;
+      if (it.repeat_until) rule += `;UNTIL=${d8(it.repeat_until)}T235959`;
+      lines.push(rule);
+    }
+    const prefix = it.type === 'assignment' || it.type === 'project' ? 'Due: ' : '';
+    lines.push(fold(`SUMMARY:${icsEsc(prefix + it.title)}`));
+    if (it.location) lines.push(fold(`LOCATION:${icsEsc(it.location)}`));
+    const desc = [it.description, it.resources?.length ? `Bring: ${it.resources.join(', ')}` : ''].filter(Boolean).join('\n\n');
+    if (desc) lines.push(fold(`DESCRIPTION:${icsEsc(desc)}`));
+    if (it.category) lines.push(fold(`CATEGORIES:${icsEsc(it.category)}`));
+    lines.push('END:VEVENT');
+  }
+  lines.push('END:VCALENDAR');
+  return lines.join('\r\n');
+}

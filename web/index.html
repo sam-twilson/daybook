@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Daybook</title>
+  <link rel="icon" type="image/png" href="/icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#4f46e5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Daybook">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span>Daybook</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <a href="#today" data-tab="today" role="tab">Today</a>
+      <a href="#calendar" data-tab="calendar" role="tab">Calendar</a>
+      <a href="#tracker" data-tab="tracker" role="tab">Tracker</a>
+      <a href="#add" data-tab="add" role="tab" class="tab-add">+ Add</a>
+      <a href="#settings" data-tab="settings" role="tab" aria-label="Settings">Settings</a>
+    </nav>
+    <div id="ai-status" class="ai-status" title="AI status"></div>
+  </header>
+
+  <main>
+    <section id="view-today" class="view" hidden></section>
+    <section id="view-calendar" class="view" hidden></section>
+    <section id="view-tracker" class="view" hidden></section>
+    <section id="view-add" class="view" hidden></section>
+    <section id="view-settings" class="view" hidden></section>
+  </main>
+
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

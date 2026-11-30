@@ -1,0 +1,1484 @@
+"""
+Daybook - local planner server.
+
+Runs a small web server on http://localhost:8765 that:
+  * serves the app (the files in ./web), optionally to your phone (passcode protected)
+  * stores your items and settings as JSON files in ./data
+  * talks to Claude (Anthropic API) to read text, emails, files and screenshots
+    and to write your daily briefing
+  * keeps your Canvas assignments in sync through Canvas's calendar feed
+
+Start it with start.bat (Windows) or:  python server.py
+"""
+
+import base64
+import email
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import webbrowser
+import zipfile
+from datetime import date, datetime, timedelta, timezone
+from email import policy
+from html import unescape as html_unescape
+from http.cookies import SimpleCookie
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+try:
+    import anthropic
+except ImportError:  # app still works without AI
+    anthropic = None
+
+try:
+    import qrcode
+    import qrcode.image.svg
+except ImportError:  # QR codes are a nicety; phone access works without them
+    qrcode = None
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
+
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+DATA = Path(os.environ.get("DAYBOOK_DATA") or ROOT / "data")
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("DAYBOOK_PORT", "8765"))
+MAX_BODY = 60 * 1024 * 1024  # 60 MB (base64 attachments)
+
+DEFAULT_MODEL = "claude-opus-5-5"
+# $ per million tokens (input, output) - used only to show you an estimated cost
+PRICING = {
+    "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-haiku-5-5": (0.10, 0.50),
+}
+# Models that accept the server-side refusal fallback ("fallbacks": "default")
+FALLBACK_MODELS = {"claude-opus-5-5", "claude-sonnet-5-5"}
+
+DEFAULT_SETTINGS = {
+    "name": "",
+    "location": None,  # {"name": "...", "lat": .., "lon": ..}
+    "units": "fahrenheit",
+    "model": DEFAULT_MODEL,
+    "auto_briefing": True,
+    "api_key": "",
+    "week_starts_monday": False,
+    "phone_access": False,
+    "passcode_hash": "",
+    "passcode_salt": "",
+    "canvas_feed_url": "",
+    "canvas_last_sync": "",
+    "canvas_last_result": "",
+    "canvas_hidden": [],
+    "canvas_courses": [],
+}
+
+LOCK = threading.Lock()
+FILE_LOCK = threading.RLock()  # one reader/writer at a time (Windows can't replace a file someone is reading)
+
+
+# --------------------------------------------------------------------------- storage
+
+def _path(name):
+    return DATA / f"{name}.json"
+
+
+def load(name, default):
+    p = _path(name)
+    with FILE_LOCK:
+        if not p.exists():
+            return default
+        for attempt in range(6):
+            try:
+                text = p.read_text(encoding="utf-8")
+                break
+            except OSError:
+                # Briefly locked (antivirus, OneDrive, backup tools). Wait - never treat this as "empty".
+                if attempt == 5:
+                    raise
+                time.sleep(0.15)
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            # Truly damaged: keep a copy so nothing is silently lost, then start fresh.
+            try:
+                p.replace(p.with_suffix(f".broken-{datetime.now():%Y%m%d%H%M%S}.json"))
+            except OSError:
+                pass
+            return default
+
+
+def save(name, obj):
+    DATA.mkdir(exist_ok=True)
+    p = _path(name)
+    tmp = p.with_suffix(".tmp")
+    data = json.dumps(obj, indent=2, ensure_ascii=False)
+    with FILE_LOCK:
+        tmp.write_text(data, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(tmp, p)
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.15)
+
+
+def get_settings():
+    s = dict(DEFAULT_SETTINGS)
+    s.update(load("settings", {}))
+    return s
+
+
+def public_settings():
+    s = get_settings()
+    for k in ("passcode_hash", "passcode_salt"):
+        s.pop(k, None)
+    feed = s.pop("canvas_feed_url", "") or ""
+    s["canvas_connected"] = bool(feed)
+    s["canvas_feed_hint"] = urlparse(feed).netloc if feed else ""
+    key = s.pop("api_key", "") or ""
+    s["has_api_key"] = bool(key)
+    s["api_key_hint"] = ("..." + key[-4:]) if len(key) > 8 else ""
+    s["env_api_key"] = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    s["ai_library"] = anthropic is not None
+    s["ai_ready"] = ai_ready()
+    return s
+
+
+# --------------------------------------------------------------------------- items
+
+ITEM_TYPES = ["event", "appointment", "class", "test", "assignment", "project", "reminder", "other"]
+TEXT_FIELDS = ["title", "type", "date", "end_date", "start_time", "end_time", "location",
+               "category", "description", "priority", "repeat", "repeat_until", "source",
+               "ext_id", "ext_hash", "ext_type", "ext_ver"]
+
+
+def clean_item(raw, existing=None):
+    """Normalise an item coming from the browser or from Claude."""
+    it = dict(existing or {})
+    for f in TEXT_FIELDS:
+        if f in raw:
+            v = raw.get(f)
+            it[f] = "" if v is None else str(v).strip()
+    if "all_day" in raw:
+        it["all_day"] = bool(raw.get("all_day"))
+    if "done" in raw:
+        it["done"] = bool(raw.get("done"))
+    if "resources" in raw:
+        it["resources"] = [str(r).strip() for r in (raw.get("resources") or []) if str(r).strip()]
+    if "repeat_days" in raw:
+        it["repeat_days"] = sorted({int(d) for d in (raw.get("repeat_days") or []) if str(d).isdigit() and 0 <= int(d) <= 6})
+    if "subtasks" in raw:
+        subs = []
+        for s in raw.get("subtasks") or []:
+            title = str(s.get("title", "")).strip()
+            if not title:
+                continue
+            subs.append({
+                "id": s.get("id") or uuid.uuid4().hex[:10],
+                "title": title,
+                "date": str(s.get("date") or "").strip(),
+                "done": bool(s.get("done")),
+            })
+        it["subtasks"] = subs
+
+    it.setdefault("id", uuid.uuid4().hex)
+    it.setdefault("title", "Untitled")
+    if it.get("type") not in ITEM_TYPES:
+        it["type"] = "other"
+    if it.get("priority") not in ("low", "medium", "high"):
+        it["priority"] = "medium"
+    if it.get("repeat") not in ("none", "daily", "weekly", "monthly"):
+        it["repeat"] = "none"
+    for f in ("date", "end_date", "repeat_until"):
+        if it.get(f) and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", it[f]):
+            it[f] = ""
+    for f in ("start_time", "end_time"):
+        if it.get(f) and not re.fullmatch(r"\d{1,2}:\d{2}", it[f]):
+            it[f] = ""
+        elif it.get(f) and len(it[f]) == 4:
+            it[f] = "0" + it[f]
+    if not it.get("date"):
+        it["date"] = date.today().isoformat()
+    if it.get("end_date") and it["end_date"] <= it["date"]:
+        it["end_date"] = ""
+    if it.get("end_time") and it["end_time"] == it.get("start_time"):
+        it["end_time"] = ""  # "4 PM - 4 PM" is just "4 PM"
+    it["all_day"] = bool(it.get("all_day")) or not it.get("start_time")
+    if it["all_day"]:
+        it["start_time"] = ""
+        it["end_time"] = ""
+    for f, d in (("resources", []), ("subtasks", []), ("repeat_days", []), ("done", False),
+                 ("location", ""), ("category", ""), ("description", ""), ("end_date", ""),
+                 ("repeat_until", ""), ("source", "manual")):
+        it.setdefault(f, d)
+    now = datetime.now().isoformat(timespec="seconds")
+    it.setdefault("created_at", now)
+    it["updated_at"] = now
+    return it
+
+
+# --------------------------------------------------------------------------- file reading
+
+IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+TEXT_EXT = {".txt", ".md", ".csv", ".json", ".text", ".log", ".rtf"}
+
+
+def strip_html(html):
+    html = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", html)
+    html = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>|</h\d>", "\n", html)
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = html_unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    return re.sub(r"\n\s*\n+", "\n\n", text).strip()
+
+
+def read_eml(raw_bytes):
+    msg = email.message_from_bytes(raw_bytes, policy=policy.default)
+    parts = [f"Subject: {msg.get('subject', '')}",
+             f"From: {msg.get('from', '')}",
+             f"To: {msg.get('to', '')}",
+             f"Sent: {msg.get('date', '')}", ""]
+    body = msg.get_body(preferencelist=("plain", "html"))
+    if body is not None:
+        content = body.get_content()
+        if body.get_content_type() == "text/html":
+            content = strip_html(content)
+        parts.append(content)
+    attachments = [a.get_filename() for a in msg.iter_attachments() if a.get_filename()]
+    if attachments:
+        parts.append("\n[Attachments: " + ", ".join(attachments) + "]")
+    return "\n".join(parts)
+
+
+def read_docx(raw_bytes):
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    xml = re.sub(r"</w:p>", "\n", xml)
+    xml = re.sub(r"<w:tab/>", "\t", xml)
+    return html_unescape(re.sub(r"<[^>]+>", "", xml)).strip()
+
+
+def file_to_blocks(f):
+    """Turn one uploaded file into Claude content blocks. Returns (blocks, note)."""
+    name = f.get("name") or "file"
+    mime = (f.get("type") or "").lower()
+    data_b64 = f.get("data") or ""
+    ext = os.path.splitext(name)[1].lower()
+    raw = base64.b64decode(data_b64)
+
+    if mime in IMAGE_TYPES or ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+        if mime not in IMAGE_TYPES:
+            mime = {".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "image/jpeg")
+        return [{"type": "text", "text": f"[Image: {name}]"},
+                {"type": "image", "source": {"type": "base64", "media_type": mime, "data": data_b64}}], None
+    if mime == "application/pdf" or ext == ".pdf":
+        return [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data_b64},
+                 "title": name}], None
+    if ext == ".eml" or mime == "message/rfc822":
+        return [{"type": "text", "text": f"[Email file: {name}]\n{read_eml(raw)}"}], None
+    if ext == ".docx":
+        return [{"type": "text", "text": f"[Word document: {name}]\n{read_docx(raw)}"}], None
+    if ext in (".html", ".htm") or mime == "text/html":
+        return [{"type": "text", "text": f"[Web page / HTML: {name}]\n{strip_html(raw.decode('utf-8', 'ignore'))}"}], None
+    if ext in TEXT_EXT or mime.startswith("text/"):
+        return [{"type": "text", "text": f"[File: {name}]\n{raw.decode('utf-8', 'ignore')}"}], None
+    return [], f"Skipped {name}: this file type isn't supported (try PDF, image, .eml, .docx or .txt)."
+
+
+# --------------------------------------------------------------------------- .ics import
+
+def _ics_unescape(v):
+    return v.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+
+
+def _ics_dt(val, params):
+    """Return (YYYY-MM-DD, HH:MM or '') in local time."""
+    val = val.strip()
+    if params.get("VALUE") == "DATE" or re.fullmatch(r"\d{8}", val):
+        d = datetime.strptime(val[:8], "%Y%m%d")
+        return d.strftime("%Y-%m-%d"), ""
+    is_utc = val.endswith("Z")
+    dt = datetime.strptime(val.rstrip("Z")[:15], "%Y%m%dT%H%M%S")
+    if is_utc:
+        dt = dt.replace(tzinfo=timezone.utc).astimezone()
+    elif params.get("TZID") and ZoneInfo is not None:
+        try:
+            dt = dt.replace(tzinfo=ZoneInfo(params["TZID"].strip('"'))).astimezone()
+        except Exception:
+            pass
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
+
+
+ICS_DAYS = {"SU": 0, "MO": 1, "TU": 2, "WE": 3, "TH": 4, "FR": 5, "SA": 6}
+
+
+def parse_ics(text):
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    unfolded = []
+    for line in lines:
+        if line[:1] in (" ", "\t") and unfolded:
+            unfolded[-1] += line[1:]
+        else:
+            unfolded.append(line)
+
+    items, cur, kind = [], None, None
+    for line in unfolded:
+        up = line.strip().upper()
+        if up in ("BEGIN:VEVENT", "BEGIN:VTODO"):
+            cur, kind = {}, up.split(":")[1]
+            continue
+        if up in ("END:VEVENT", "END:VTODO"):
+            if cur is not None:
+                try:
+                    items.append(_ics_to_item(cur, kind))
+                except Exception:
+                    pass
+            cur = None
+            continue
+        if cur is None or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        name, *params = key.split(";")
+        p = {}
+        for x in params:
+            if "=" in x:
+                k, v = x.split("=", 1)
+                p[k.upper()] = v
+        cur.setdefault(name.upper(), (val, p))
+    return items
+
+
+def _ics_to_item(ev, kind):
+    item = {"title": _ics_unescape(ev.get("SUMMARY", ("Untitled", {}))[0]).strip(),
+            "location": _ics_unescape(ev.get("LOCATION", ("", {}))[0]),
+            "description": _ics_unescape(ev.get("DESCRIPTION", ("", {}))[0])[:2000],
+            "type": "event", "source": "ics"}
+    if ev.get("UID"):
+        item["ext_id"] = "ics:" + ev["UID"][0].strip()
+    if ev.get("URL"):
+        item["url"] = ev["URL"][0].strip()
+    start = ev.get("DTSTART") or ev.get("DUE")
+    if not start:
+        raise ValueError("no date")
+    d, t = _ics_dt(*start)
+    item["date"], item["start_time"] = d, t
+    item["all_day"] = not t
+    if kind == "VTODO":
+        item["type"] = "assignment"
+    end = ev.get("DTEND")
+    if end:
+        ed, et = _ics_dt(*end)
+        if t:
+            item["end_time"] = et if ed == d else ""
+            if ed != d:
+                item["end_date"] = ed
+        else:  # all-day DTEND is exclusive
+            last = (datetime.strptime(ed, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            if last > d:
+                item["end_date"] = last
+    rrule = ev.get("RRULE")
+    if rrule:
+        rr = dict(x.split("=", 1) for x in rrule[0].split(";") if "=" in x)
+        freq = rr.get("FREQ", "").upper()
+        item["repeat"] = {"DAILY": "daily", "WEEKLY": "weekly", "MONTHLY": "monthly"}.get(freq, "none")
+        if rr.get("BYDAY") and item["repeat"] == "weekly":
+            item["repeat_days"] = [ICS_DAYS[x[-2:]] for x in rr["BYDAY"].split(",") if x[-2:] in ICS_DAYS]
+        if rr.get("UNTIL"):
+            item["repeat_until"] = _ics_dt(rr["UNTIL"], {})[0]
+    item["type"] = guess_type(item["title"], item["type"])
+    return item
+
+
+TYPE_WORDS = [
+    (r"\b(exams?|quiz(zes)?|tests?|midterms?|finals)\b", "test"),
+    (r"\bprojects?\b", "project"),
+    (r"\b(due|homework|hw|assignments?|essay|paper|lab report|problem set)\b", "assignment"),
+    (r"\b(appointment|appt|doctor|dentist|orthodontist|therapy|check-?up)\b", "appointment"),
+    (r"\b(lecture|class|recitation|seminar)\b", "class"),
+]
+
+
+def guess_type(title, default):
+    """Pick a type from whole words in the title ("Final Project" is a project, not a test)."""
+    low = title.lower()
+    for pattern, typ in TYPE_WORDS:
+        if re.search(pattern, low):
+            return typ
+    return default
+
+
+# --------------------------------------------------------------------------- Claude
+
+def api_key():
+    return get_settings().get("api_key") or os.environ.get("ANTHROPIC_API_KEY", "")
+
+
+def ai_ready():
+    return anthropic is not None and bool(api_key())
+
+
+class AIError(Exception):
+    pass
+
+
+def ask_claude(system, content, schema, effort="medium", max_tokens=16000):
+    """One structured-output call to Claude. Returns (parsed_json, usage_info)."""
+    if anthropic is None:
+        raise AIError("The 'anthropic' Python library isn't installed. Run start.bat again to install it.")
+    key = api_key()
+    if not key:
+        raise AIError("No Claude API key yet. Add one in Settings to turn on AI features.")
+    model = get_settings().get("model") or DEFAULT_MODEL
+    client = anthropic.Anthropic(api_key=key, timeout=180.0)
+
+    params = dict(
+        model=model,
+        max_tokens=max_tokens,
+        system=system,
+        messages=[{"role": "user", "content": content}],
+        output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+    )
+    try:
+        if model in FALLBACK_MODELS:
+            try:
+                # If a safety classifier wrongly declines, the API retries on a fallback model.
+                resp = client.beta.messages.create(
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default", **params)
+            except anthropic.BadRequestError as e:
+                if "fallback" not in str(e).lower():
+                    raise
+                resp = client.messages.create(**params)
+        else:
+            resp = client.messages.create(**params)
+    except anthropic.AuthenticationError:
+        raise AIError("Your Claude API key was rejected. Check it in Settings.")
+    except anthropic.PermissionDeniedError:
+        raise AIError("Your API key doesn't have permission for this model.")
+    except anthropic.NotFoundError:
+        raise AIError(f"Model '{model}' wasn't found. Pick another model in Settings.")
+    except anthropic.RateLimitError:
+        raise AIError("Claude is rate-limiting requests right now. Wait a minute and try again.")
+    except anthropic.BadRequestError as e:
+        msg = str(e)
+        if "credit" in msg.lower() or "billing" in msg.lower():
+            raise AIError("Your Anthropic account is out of credits. Add credits at console.anthropic.com.")
+        raise AIError(f"Claude couldn't process that request: {msg[:300]}")
+    except anthropic.APIStatusError as e:
+        raise AIError(f"Claude had a server problem ({e.status_code}). Try again shortly.")
+    except anthropic.APIConnectionError:
+        raise AIError("Couldn't reach Claude. Check your internet connection.")
+
+    if resp.stop_reason == "refusal":
+        raise AIError("Claude declined to process this content.")
+    if resp.stop_reason == "max_tokens":
+        raise AIError("The response was too long. Try sending less at once.")
+    text = next((b.text for b in resp.content if getattr(b, "type", "") == "text"), "")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        raise AIError("Claude's reply couldn't be read. Please try again.")
+
+    u = resp.usage
+    pin, pout = PRICING.get(model, (4.0, 20.0))
+    in_tok = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) + (getattr(u, "cache_creation_input_tokens", 0) or 0)
+    cost = in_tok / 1e6 * pin + (u.output_tokens or 0) / 1e6 * pout
+    return data, {"model": getattr(resp, "model", model), "input_tokens": in_tok,
+                  "output_tokens": u.output_tokens, "est_cost_usd": round(cost, 4)}
+
+
+def _str(desc=None):
+    s = {"type": "string"}
+    if desc:
+        s["description"] = desc
+    return s
+
+
+EXTRACT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": _str("One short sentence describing what you found."),
+        "notes_for_user": _str("Anything ambiguous or assumed (e.g. a guessed year or time). Empty string if none."),
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": _str("Short, specific title, e.g. 'Bio 101 Midterm (Ch. 4-7)'."),
+                    "type": {"type": "string", "enum": ITEM_TYPES},
+                    "date": _str("YYYY-MM-DD. For assignments/projects this is the due date."),
+                    "end_date": _str("YYYY-MM-DD for multi-day items, else empty string."),
+                    "all_day": {"type": "boolean"},
+                    "start_time": _str("HH:MM 24-hour, or empty string. For deadlines use the due time."),
+                    "end_time": _str("HH:MM 24-hour, or empty string."),
+                    "location": _str(),
+                    "category": _str("Class, course, client or area of life, e.g. 'CHEM 210', 'Work', 'Health'."),
+                    "description": _str("Key details copied or summarised from the source: requirements, topics, instructions, links, contact info."),
+                    "resources": {"type": "array", "items": {"type": "string"},
+                                  "description": "Things to bring, have ready, or study: materials, documents, links, logins."},
+                    "subtasks": {
+                        "type": "array",
+                        "description": "Preparation steps with suggested dates on or before the item date (never before today).",
+                        "items": {
+                            "type": "object",
+                            "properties": {"title": _str(), "date": _str("YYYY-MM-DD or empty string")},
+                            "required": ["title", "date"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "priority": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "repeat": {"type": "string", "enum": ["none", "daily", "weekly", "monthly"]},
+                    "repeat_days": {"type": "array", "items": {"type": "integer"},
+                                    "description": "For weekly repeats: weekdays 0=Sunday..6=Saturday. Empty otherwise."},
+                    "repeat_until": _str("YYYY-MM-DD last date of a repeating series, or empty string."),
+                },
+                "required": ["title", "type", "date", "end_date", "all_day", "start_time", "end_time", "location",
+                             "category", "description", "resources", "subtasks", "priority", "repeat",
+                             "repeat_days", "repeat_until"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["summary", "notes_for_user", "items"],
+    "additionalProperties": False,
+}
+
+EXTRACT_SYSTEM = """You turn messy real-world input into calendar and to-do items for a personal planner.
+The input may be a typed description, a forwarded email, a syllabus, a PDF, a flyer, or a screenshot of a text, chat, website or portal.
+
+How to work:
+- Find every distinct event, appointment, class, test/quiz/exam, assignment, project, deadline or reminder that the user would want on their calendar. Ignore signatures, ads, legal footers and anything already in the past unless the user clearly wants it recorded.
+- Resolve relative dates ("next Friday", "tomorrow", "in two weeks", "the 5th") against the current date given to you. If a year is missing, choose the next upcoming occurrence.
+- Use 24-hour HH:MM times. If there is no time, set all_day to true and leave times empty. A deadline like "due 11:59 pm Friday" becomes an assignment on Friday with start_time 23:59.
+- A recurring class or meeting ("MWF 10-10:50 until Dec 12") is ONE item with repeat "weekly", repeat_days and repeat_until.
+- Pick the most specific type. Tests/quizzes/exams/midterms/finals -> test. Homework, essays, labs, submissions -> assignment. Multi-week work -> project. Doctor/dentist/advisor/haircut/interview -> appointment.
+- resources: practical things to bring or have ready (e.g. calculator, photo ID, insurance card, laptop & charger, printed essay, study guide, the link to submit). Use what the source says first, then add a few sensible ones. Keep each under 60 characters.
+- subtasks: for tests, assignments and projects, suggest 2-5 concrete prep steps spread out on sensible dates between today and the due date (e.g. "Review chapters 4-5", "Draft outline", "Final proofread"). For simple events and appointments, leave it empty or add at most one (e.g. "Confirm appointment").
+- priority: high for exams, big deadlines and anything due within 2 days; low for optional things.
+- description: keep the important specifics from the source (topics covered, page counts, room numbers, instructions, phone numbers, URLs). Do not invent facts.
+- Put anything you had to guess in notes_for_user so the user can double-check it.
+- If there is truly nothing to schedule, return an empty items list and explain why in notes_for_user."""
+
+
+def extract_items(body):
+    text = (body.get("text") or "").strip()
+    files = body.get("files") or []
+    now_str = body.get("now") or datetime.now().isoformat(timespec="minutes")
+    tz = body.get("tz") or ""
+
+    # .ics calendar files never need AI
+    ics_items, other_files, notes = [], [], []
+    for f in files:
+        if (f.get("name") or "").lower().endswith(".ics") or f.get("type") == "text/calendar":
+            try:
+                ics_items += parse_ics(base64.b64decode(f["data"]).decode("utf-8", "ignore"))
+            except Exception as e:
+                notes.append(f"Couldn't read {f.get('name')}: {e}")
+        else:
+            other_files.append(f)
+
+    result = {"items": ics_items, "summary": "", "notes_for_user": "", "usage": None}
+    if ics_items:
+        result["summary"] = f"Imported {len(ics_items)} item(s) from calendar file."
+
+    if text or other_files:
+        blocks = []
+        for f in other_files:
+            try:
+                b, note = file_to_blocks(f)
+            except Exception as e:
+                b, note = [], f"Couldn't read {f.get('name')}: {e}"
+            blocks += b
+            if note:
+                notes.append(note)
+        try:
+            when = datetime.fromisoformat(now_str)
+            when_txt = when.strftime("%A, %B %d, %Y at %I:%M %p").replace(" 0", " ")
+        except ValueError:
+            when_txt = now_str
+        intro = f"Current date and time: {when_txt}" + (f" (time zone {tz})" if tz else "") + "."
+        if text:
+            blocks.append({"type": "text", "text": "What the user typed or pasted:\n" + text})
+        if not blocks:
+            raise AIError(" ".join(n for n in notes if n) or "Nothing readable was provided.")
+        blocks.insert(0, {"type": "text", "text": intro})
+        blocks.append({"type": "text", "text": "Extract the items to track."})
+        data, usage = ask_claude(EXTRACT_SYSTEM, blocks, EXTRACT_SCHEMA, effort="medium")
+        for it in data.get("items", []):
+            it["source"] = "ai"
+        result["items"] += data.get("items", [])
+        result["summary"] = " ".join(x for x in (result["summary"], data.get("summary", "")) if x)
+        notes.append(data.get("notes_for_user", ""))
+        result["usage"] = usage
+
+    result["notes_for_user"] = "\n".join(n for n in notes if n)
+    return result
+
+
+DIGEST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": _str("A short, upbeat one-line headline for the day (max 12 words)."),
+        "overview": _str("2-4 sentences: what the day looks like, the busiest stretch, and what matters most."),
+        "priorities": {"type": "array", "items": {"type": "string"},
+                       "description": "Top 1-4 things to focus on today, most important first."},
+        "item_tips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": _str("The id of the schedule item this tip is for."),
+                    "tip": _str("One or two sentences of genuinely useful, specific advice for this item."),
+                    "bring": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["id", "tip", "bring"],
+                "additionalProperties": False,
+            },
+        },
+        "weather_tip": _str("What the weather means for the day (clothes, umbrella, travel time). Empty if no weather."),
+        "look_ahead": {"type": "array", "items": {"type": "string"},
+                       "description": "Brief heads-ups about upcoming deadlines/tests in the next week and what to start now."},
+        "closing": _str("One short encouraging sentence."),
+    },
+    "required": ["headline", "overview", "priorities", "item_tips", "weather_tip", "look_ahead", "closing"],
+    "additionalProperties": False,
+}
+
+DIGEST_SYSTEM = """You write a personal morning briefing for a daily planner app. The reader opens it first thing in the morning.
+Be warm but efficient - like a sharp personal assistant. Be specific to the actual items; never pad with generic filler.
+- overview: summarise the shape of the day (e.g. "Three classes back-to-back until 2, then a free afternoon to prep for Thursday's exam").
+- priorities: the few things that most need attention today, including prep tasks and anything overdue.
+- item_tips: for each schedule item that benefits from it, give a practical tip (when to leave, what to review, what to double-check) and a short 'bring' list. Use the item ids given. Skip items where you have nothing useful to add.
+- weather_tip: concrete advice tied to the forecast and the day's plans.
+- look_ahead: the upcoming tests/deadlines worth acting on today, with a suggested small next step.
+Keep every string concise. Do not invent events that aren't in the data."""
+
+
+DIGEST_LOCK = threading.Lock()
+
+
+def make_digest(body):
+    date_key = body.get("date") or date.today().isoformat()
+    schedule = body.get("schedule") or {}
+    weather = body.get("weather")
+    mode = body.get("generate", "never")  # auto | force | never
+    h = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:16]
+
+    with LOCK:
+        digests = load("digests", {})
+    cached = digests.get(date_key)
+    if mode != "force":
+        if cached:
+            return {"data": cached["data"], "stale": cached.get("hash") != h,
+                    "generated_at": cached.get("generated_at"), "usage": None}
+        if mode != "auto" or not ai_ready():
+            return {"data": None, "stale": False, "generated_at": None, "usage": None}
+
+    # Phone and computer may both ask at the same moment: only one writes it, the other waits and reuses it.
+    with DIGEST_LOCK:
+        if mode == "auto":
+            with LOCK:
+                cached = load("digests", {}).get(date_key)
+            if cached:
+                return {"data": cached["data"], "stale": cached.get("hash") != h,
+                        "generated_at": cached.get("generated_at"), "usage": None}
+        name = get_settings().get("name") or ""
+        payload = {"date": date_key, "reader_name": name, "schedule": schedule, "weather": weather}
+        content = [{"type": "text", "text": "Write the briefing for this day. Data:\n" + json.dumps(payload, indent=1)}]
+        data, usage = ask_claude(DIGEST_SYSTEM, content, DIGEST_SCHEMA, effort="low", max_tokens=8000)
+        gen_at = datetime.now().isoformat(timespec="minutes")
+        with LOCK:
+            digests = load("digests", {})
+            digests[date_key] = {"hash": h, "data": data, "generated_at": gen_at}
+            for k in sorted(digests)[:-21]:  # keep three weeks
+                digests.pop(k, None)
+            save("digests", digests)
+    return {"data": data, "stale": False, "generated_at": gen_at, "usage": usage}
+
+
+def test_key():
+    data, usage = ask_claude("Reply with the requested JSON.", [{"type": "text", "text": "Say ok."}],
+                             {"type": "object", "properties": {"ok": {"type": "string"}},
+                              "required": ["ok"], "additionalProperties": False},
+                             effort="low", max_tokens=2000)
+    return {"ok": True, "usage": usage}
+
+
+# --------------------------------------------------------------------------- phone access
+
+SESSION_COOKIE = "daybook_session"
+SESSION_DAYS = 180
+FAILED_LOGINS = {}  # ip -> [timestamps]
+SERVER = {"httpd": None, "host": None, "restart": False}
+
+
+def is_loopback(ip):
+    try:
+        return ipaddress.ip_address(ip.split("%")[0]).is_loopback or ip.startswith("::ffff:127.")
+    except ValueError:
+        return False
+
+
+def hash_passcode(code, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", code.encode("utf-8"), bytes.fromhex(salt_hex), 200_000).hex()
+
+
+def check_passcode(code):
+    s = get_settings()
+    if not s.get("passcode_hash") or not code:
+        return False
+    return hmac.compare_digest(hash_passcode(code, s["passcode_salt"]), s["passcode_hash"])
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def new_session(device):
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with LOCK:
+        sessions = {k: v for k, v in load("sessions", {}).items()
+                    if now - v.get("last_seen", 0) < SESSION_DAYS * 86400}
+        sessions[_token_hash(token)] = {"created": now, "last_seen": now, "device": device[:160]}
+        save("sessions", sessions)
+    return token
+
+
+def valid_session(token):
+    if not token:
+        return False
+    h = _token_hash(token)
+    now = time.time()
+    with LOCK:
+        sessions = load("sessions", {})
+        sess = sessions.get(h)
+        if not sess or now - sess.get("last_seen", 0) > SESSION_DAYS * 86400:
+            return False
+        if now - sess["last_seen"] > 3600:
+            sess["last_seen"] = now
+            save("sessions", sessions)
+    return True
+
+
+def end_session(token):
+    if not token:
+        return
+    with LOCK:
+        sessions = load("sessions", {})
+        if sessions.pop(_token_hash(token), None):
+            save("sessions", sessions)
+
+
+def login_blocked(ip):
+    now = time.time()
+    FAILED_LOGINS[ip] = [t for t in FAILED_LOGINS.get(ip, []) if now - t < 600]
+    return len(FAILED_LOGINS[ip]) >= 5
+
+
+def network_addresses():
+    """IPv4 addresses a phone could use to reach this computer, best first."""
+    primary = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))  # no packet is sent; this just picks the main network card
+        primary = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pass
+    ips = set([primary] if primary else [])
+    try:
+        ips |= {i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        pass
+    out = []
+    for ip in ips:
+        a = ipaddress.ip_address(ip)
+        if a.is_loopback or a.is_link_local:
+            continue
+        if a in ipaddress.ip_network("100.64.0.0/10"):
+            out.append((1, ip, "Tailscale - works anywhere (home, school, mobile data)"))
+        elif ip == primary:
+            out.append((0, ip, "Same Wi-Fi as this computer"))
+        elif a.is_private:
+            out.append((2, ip, "Other network adapter (try this only if the first one doesn't work)"))
+    return [{"ip": ip, "label": label} for _, ip, label in sorted(out)]
+
+
+def qr_svg(text):
+    if qrcode is None:
+        return ""
+    try:
+        img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=10, border=2)
+        svg = img.to_string(encoding="unicode")
+        return re.sub(r'width="[^"]+" height="[^"]+" ', "", svg, count=1)  # let CSS size it
+    except Exception:
+        return ""
+
+
+def phone_status():
+    s = get_settings()
+    listening_all = SERVER.get("host") == "0.0.0.0"
+    addrs = []
+    if s.get("phone_access") and listening_all:
+        for a in network_addresses():
+            url = f"http://{a['ip']}:{PORT}/"
+            addrs.append({**a, "url": url, "qr": qr_svg(url)})
+    with LOCK:
+        phones = len(load("sessions", {}))
+    return {"enabled": bool(s.get("phone_access")), "has_passcode": bool(s.get("passcode_hash")),
+            "listening_all": listening_all, "addresses": addrs, "phones_signed_in": phones}
+
+
+def bind_host():
+    return "0.0.0.0" if get_settings().get("phone_access") else HOST
+
+
+def schedule_restart():
+    """Re-open the server on a different network setting without closing the app."""
+    def go():
+        time.sleep(0.7)
+        SERVER["restart"] = True
+        if SERVER["httpd"]:
+            SERVER["httpd"].shutdown()
+    threading.Thread(target=go, daemon=True).start()
+
+
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#4f46e5"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<title>Daybook - sign in</title>
+<style>
+ body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1117;color:#e8eaf1;
+   font:16px/1.5 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif;padding:1rem;box-sizing:border-box}
+ .box{box-sizing:border-box;width:min(360px,100%);background:#171a23;border:1px solid #2a2f3d;border-radius:18px;padding:1.6rem}
+ img{width:56px;height:56px;border-radius:14px} h1{font-size:1.4rem;margin:.6rem 0 .2rem}
+ p{color:#9aa1b5;margin:.2rem 0 1rem} input{width:100%;box-sizing:border-box;font-size:1.1rem;padding:.7rem .8rem;
+   border-radius:10px;border:1px solid #2a2f3d;background:#0f1117;color:#e8eaf1;letter-spacing:.1em}
+ button{width:100%;margin-top:.8rem;font-size:1rem;font-weight:600;padding:.75rem;border:0;border-radius:10px;
+   background:#818cf8;color:#0f1117} .err{color:#f87171;font-weight:600}
+</style></head><body><form class="box" method="post" action="/login">
+<img src="/icons/icon-192.png" alt=""><h1>Daybook</h1><p>Enter the passcode you set on your computer.</p>
+{msg}<input name="passcode" type="password" autocomplete="current-password" autofocus required
+ placeholder="Passcode"><button type="submit">Sign in</button></form></body></html>"""
+
+OFF_HTML = """<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daybook</title></head><body style="font-family:system-ui;padding:2rem;background:#0f1117;color:#e8eaf1">
+<h1>Phone access is off</h1><p>Turn it on in Daybook &rarr; Settings &rarr; Phone access, on your computer.</p></body></html>"""
+
+WRONG_CODE = '<p class="err">That passcode didn&#39;t match.</p>'
+TOO_MANY = '<p class="err">Too many wrong tries. Wait 10 minutes.</p>'
+
+
+# --------------------------------------------------------------------------- Canvas
+
+CANVAS_LOCK = threading.Lock()
+CANVAS_SYNC_HOURS = 3
+CANVAS_SHAPE_VERSION = "2"  # bump when canvas_shape changes, so existing items get re-shaped once
+CANVAS_FIELDS = ("title", "date", "end_date", "start_time", "end_time", "all_day", "location", "description", "category")
+TERM_RE = r"\s*[-_ ]?\b(19|20)\d{2}\s*(FS|SP|SS|WS|FA|SU|WI|Fall|Spring|Summer|Winter)\b|\b(Fall|Spring|Summer|Winter)\s+\d{2,4}\b"
+
+
+def check_canvas_url(url):
+    url = (url or "").strip()
+    u = urlparse(url)
+    if u.scheme == "webcal":
+        url = "https" + url[len("webcal"):]
+        u = urlparse(url)
+    if u.scheme != "https" or not u.netloc:
+        raise ValueError("Paste the full Calendar Feed link from Canvas (it starts with https://).")
+    if "/feeds/calendars/" not in u.path and not u.path.endswith(".ics"):
+        raise ValueError("That doesn't look like a Canvas Calendar Feed link. In Canvas: Calendar, then Calendar Feed (bottom right).")
+    return url
+
+
+def _nice_words(text):
+    small = {"of", "and", "the", "for", "in", "on", "to", "a", "an", "&"}
+    words = re.sub(r"[_]+", " ", text).split()
+    return " ".join(w.lower() if i and w.lower() in small else w[:1].upper() + w[1:].lower()
+                    for i, w in enumerate(words))
+
+
+def course_info(raw):
+    """'ISE-4230-01-58157-2026FS-STOCHASTIC MODELS' -> ('ISE 4230', 'ISE4230');
+    'COLUM-ORG-TRULASKE_MASTER'S_PROGRAMS' -> ("Trulaske Master's Programs", None)."""
+    raw = (raw or "").strip()
+    m = re.match(r"^([A-Za-z]{2,10})[-_ ]?(\d{3,4}[A-Za-z]?)(?![0-9])", raw)
+    if m:
+        return f"{m.group(1).upper()} {m.group(2).upper()}", (m.group(1) + m.group(2)).upper()
+    if "-ORG-" in raw.upper():
+        name = raw[raw.upper().index("-ORG-") + 5:]
+        name = re.sub(r"(?i)[_ ]resources$", "", name)
+        return _nice_words(name), None
+    return re.sub(TERM_RE, "", raw, flags=re.I).strip(" -_") or raw, None
+
+
+def canvas_shape(ev):
+    """Make a Canvas feed event look like a Daybook item."""
+    uid = ev.get("ext_id", "").removeprefix("ics:")
+    m = re.match(r"^(.*?)\s*\[([^\]]+)\]\s*$", ev["title"])
+    code = None
+    if m:
+        ev["title"] = m.group(1).strip()
+        ev["category"], code = course_info(m.group(2))
+    is_assignment = "assignment" in uid
+    if is_assignment:
+        ev["type"] = guess_type(ev["title"], "assignment")
+        if ev["type"] not in ("test", "project"):
+            ev["type"] = "assignment"
+        if ev.get("start_time"):
+            ev["end_time"] = ""  # a due time, not a span
+            ev.pop("end_date", None)
+    elif code:
+        # A calendar event named after the course itself ("2026FS-ENGINR-2200-02") is a class meeting.
+        compact = re.sub(r"[^A-Z0-9]", "", ev["title"].upper())  # "2026FSENGINR220002"
+        leftover = re.sub(r"[^A-Z]", "", compact.replace(code, "")) if code in compact else None
+        if leftover is not None and re.fullmatch(r"(FS|SP|SS|WS|FA|SU|WI)?", leftover):
+            ev["type"] = "class"
+            ev["title"] = f"{ev['category']} class"
+    desc = ev.get("description") or ""
+    if "<" in desc and ">" in desc:
+        desc = strip_html(desc)
+    if ev.get("url"):
+        desc = (desc + "\n\n" if desc else "") + "Open in Canvas: " + ev["url"]
+    ev["description"] = desc.strip()[:3000]
+    ev["ext_id"] = "canvas:" + uid
+    ev["ext_type"] = ev["type"]
+    ev["ext_ver"] = CANVAS_SHAPE_VERSION
+    ev["source"] = "canvas"
+    ev["priority"] = "high" if ev["type"] == "test" else "medium"
+    return ev
+
+
+def merge_multiday(events):
+    """Canvas lists a 10-day break as 10 separate all-day events. Join back-to-back days into one item.
+    Returns (events, ids that were folded into another item)."""
+    out, absorbed, groups = [], set(), {}
+    for ev in events:
+        if ev.get("all_day") and ev.get("type") != "assignment" and not ev.get("end_date"):
+            groups.setdefault((ev["title"].lower(), ev.get("category", "")), []).append(ev)
+        else:
+            out.append(ev)
+    for evs in groups.values():
+        evs.sort(key=lambda e: e["date"])
+        run = [evs[0]]
+        for e in evs[1:] + [None]:
+            if e is not None and e["date"] == (date.fromisoformat(run[-1]["date"]) + timedelta(days=1)).isoformat():
+                run.append(e)
+                continue
+            first = run[0]
+            if len(run) > 1:
+                first["end_date"] = run[-1]["date"]
+                absorbed.update(x["ext_id"] for x in run[1:])
+            out.append(first)
+            run = [e]
+    return out, absorbed
+
+
+def canvas_sync():
+    settings = get_settings()
+    url = settings.get("canvas_feed_url")
+    if not url:
+        raise ValueError("Canvas isn't connected yet.")
+    hidden = set(settings.get("canvas_hidden") or [])
+    with CANVAS_LOCK:
+        req = urllib.request.Request(url, headers={"User-Agent": "Daybook/1.0 (personal planner)"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read(20 * 1024 * 1024).decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            raise ValueError(f"Canvas returned an error ({e.code}). The feed link may have changed - copy it again from Canvas.")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ValueError("Couldn't reach Canvas. Check your internet connection.")
+        if "BEGIN:VCALENDAR" not in raw:
+            raise ValueError("That link didn't return a calendar. Make sure you copied the Calendar Feed link.")
+
+        today = date.today().isoformat()
+        cutoff = (date.today() - timedelta(days=14)).isoformat()
+        shaped = [canvas_shape(e) for e in parse_ics(raw) if e.get("ext_id")]
+        events, absorbed = merge_multiday(shaped)
+        events = [e for e in events if (e.get("end_date") or e["date"]) >= cutoff]
+        courses = sorted({e.get("category", "") for e in shaped if e.get("category")} | hidden)
+        events = [e for e in events if e.get("category", "") not in hidden]
+        feed_ids = {e["ext_id"] for e in events}
+        added = updated = removed = 0
+
+        with LOCK:
+            items = load("items", [])
+            keep = []
+            for it in items:
+                ext = str(it.get("ext_id", ""))
+                if ext.startswith("canvas:") and ext not in feed_ids:
+                    gone = (ext in absorbed
+                            or it.get("category", "") in hidden
+                            or ((it.get("end_date") or it["date"]) >= today and not it.get("done") and not it.get("subtasks")))
+                    if gone:  # merged, hidden, or deleted in Canvas (unless you'd started working on it)
+                        removed += 1
+                        continue
+                keep.append(it)
+            items = keep
+            index = {it.get("ext_id"): i for i, it in enumerate(items) if it.get("ext_id")}
+            for ev in events:
+                fingerprint = hashlib.sha256(json.dumps({k: ev.get(k) for k in CANVAS_FIELDS + ("ext_type", "ext_ver")},
+                                                        sort_keys=True).encode()).hexdigest()[:16]
+                ev["ext_hash"] = fingerprint
+                i = index.get(ev["ext_id"])
+                if i is None:
+                    if (ev.get("end_date") or ev["date"]) < today:
+                        ev["done"] = True  # already in the past when it first arrived: don't call it overdue
+                    items.append(clean_item(ev))
+                    index[ev["ext_id"]] = len(items) - 1
+                    added += 1
+                elif items[i].get("ext_hash") != fingerprint:
+                    # Canvas changed it (new due date, renamed...). Keep your checkmarks, steps and bring-lists.
+                    cur = items[i]
+                    patch = {k: ev.get(k, "") for k in CANVAS_FIELDS}
+                    patch.update(ext_hash=fingerprint, ext_ver=CANVAS_SHAPE_VERSION)
+                    if cur.get("type") == cur.get("ext_type", cur.get("type")):  # you haven't changed the type yourself
+                        patch.update(type=ev["type"], ext_type=ev["type"], priority=ev["priority"])
+                    if cur.get("ext_ver") != CANVAS_SHAPE_VERSION and (ev.get("end_date") or ev["date"]) < today:
+                        patch["done"] = True  # one-time cleanup of items imported before this rule existed
+                    items[i] = clean_item(patch, cur)
+                    updated += 1
+            save("items", items)
+            s = get_settings()
+            s["canvas_last_sync"] = datetime.now().isoformat(timespec="minutes")
+            s["canvas_courses"] = courses
+            parts = [f"{len(events)} current items", f"{added} new", f"{updated} updated"]
+            if removed:
+                parts.append(f"{removed} removed")
+            s["canvas_last_result"] = ", ".join(parts)
+            save("settings", s)
+    return {"added": added, "updated": updated, "removed": removed, "in_feed": len(events)}
+
+
+def canvas_background_loop():
+    while True:
+        time.sleep(15 * 60)
+        try:
+            s = get_settings()
+            if not s.get("canvas_feed_url"):
+                continue
+            last = s.get("canvas_last_sync")
+            if last and datetime.now() - datetime.fromisoformat(last) < timedelta(hours=CANVAS_SYNC_HOURS):
+                continue
+            canvas_sync()
+        except Exception as e:
+            sys.stderr.write(f"[canvas] sync failed: {e}\n")
+
+
+# --------------------------------------------------------------------------- HTTP
+
+class Handler(SimpleHTTPRequestHandler):
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+        ".html": "text/html", ".svg": "image/svg+xml", ".json": "application/json",
+        ".png": "image/png", ".ico": "image/x-icon", ".webmanifest": "application/manifest+json",
+    }
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=str(WEB), **kw)
+
+    def log_message(self, fmt, *args):
+        if "/api/" in (self.path or "") and not str(args[1] if len(args) > 1 else "").startswith("2"):
+            sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
+    # -- who is asking?
+    @property
+    def is_local(self):
+        return is_loopback(self.client_address[0])
+
+    def _cookie(self):
+        try:
+            c = SimpleCookie(self.headers.get("Cookie") or "")
+            return c[SESSION_COOKIE].value if SESSION_COOKIE in c else ""
+        except Exception:
+            return ""
+
+    def _gate(self, path):
+        """True if the request may go ahead; otherwise a response has already been sent."""
+        if self.is_local:
+            # Requests from this computer must use localhost (blocks DNS-rebinding tricks by websites).
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return True
+            self.send_error(403)
+            return False
+        # From another device (your phone)
+        if not get_settings().get("phone_access"):
+            self._html(OFF_HTML, 403)
+            return False
+        if path in ("/login", "/manifest.webmanifest") or path.startswith("/icons/"):
+            return True
+        if valid_session(self._cookie()):
+            return True
+        if path.startswith("/api/"):
+            self._json({"error": "Please sign in again."}, 401)
+        else:
+            self._redirect("/login")
+        return False
+
+    # -- responses
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _html(self, html, status=200, cookie=None):
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, where, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", where)
+        self.send_header("Content-Length", "0")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            raise ValueError("Upload too large (limit 60 MB).")
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def _local_only(self):
+        if not self.is_local:
+            raise PermissionError("For safety, this can only be changed on your computer.")
+
+    # -- login (phones only)
+    def _login(self):
+        if self.is_local:
+            return self._redirect("/")
+        ip = self.client_address[0]
+        if login_blocked(ip):
+            return self._html(LOGIN_HTML.replace("{msg}", TOO_MANY), 429)
+        n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        form = parse_qs(self.rfile.read(n).decode("utf-8", "ignore"))
+        code = (form.get("passcode") or [""])[0].strip()
+        if check_passcode(code):
+            FAILED_LOGINS.pop(ip, None)
+            token = new_session(self.headers.get("User-Agent") or "phone")
+            cookie = f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax"
+            return self._redirect("/", cookie)
+        FAILED_LOGINS.setdefault(ip, []).append(time.time())
+        return self._html(LOGIN_HTML.replace("{msg}", WRONG_CODE), 401)
+
+    # -- methods
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self._gate(path):
+            return
+        if path == "/login":
+            if self.is_local or valid_session(self._cookie()):
+                return self._redirect("/")
+            return self._html(LOGIN_HTML.replace("{msg}", ""))
+        if path == "/logout":
+            end_session(self._cookie())
+            return self._redirect("/login", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        if not path.startswith("/api/"):
+            if path != "/" and path.endswith("/"):
+                return self.send_error(404)
+            return super().do_GET()
+        if self.headers.get("X-Daybook") != "1":
+            return self._json({"error": "forbidden"}, 403)
+        try:
+            if path == "/api/items":
+                with LOCK:
+                    return self._json(load("items", []))
+            if path == "/api/settings":
+                return self._json({**public_settings(), "is_local": self.is_local})
+            if path == "/api/phone":
+                self._local_only()
+                return self._json(phone_status())
+            if path == "/api/backup":
+                with LOCK:
+                    return self._json({"app": "daybook", "version": 1,
+                                       "exported_at": datetime.now().isoformat(timespec="seconds"),
+                                       "items": load("items", [])})
+        except PermissionError as e:
+            return self._json({"error": str(e)}, 403)
+        return self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if urlparse(self.path).path == "/login":
+            if self._gate("/login"):
+                self._login()
+            return
+        self._dispatch("POST")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+    def _dispatch(self, method):
+        path = urlparse(self.path).path
+        if not self._gate(path):
+            return
+        # Other websites can't send this header, so they can't use your Daybook behind your back.
+        if self.headers.get("X-Daybook") != "1":
+            return self._json({"error": "forbidden"}, 403)
+        try:
+            body = self._body() if method in ("POST", "PUT") else {}
+            out = self._route(method, path, body)
+            if out is None:
+                return self._json({"error": "not found"}, 404)
+            return self._json(out)
+        except PermissionError as e:
+            return self._json({"error": str(e)}, 403)
+        except (AIError, ValueError) as e:
+            return self._json({"error": str(e)}, 400)
+        except Exception as e:  # keep the server alive no matter what
+            import traceback
+            traceback.print_exc()
+            return self._json({"error": f"Unexpected error: {e}"}, 500)
+
+    def _route(self, method, path, body):
+        # ---- items
+        if path == "/api/items" and method == "POST":
+            new = body.get("items") if isinstance(body, dict) and "items" in body else [body]
+            with LOCK:
+                items = load("items", [])
+                added = [clean_item(x) for x in new]
+                items += added
+                save("items", items)
+            return {"added": added}
+        if path == "/api/items/delete-all" and method == "POST":
+            with LOCK:
+                items = load("items", [])
+                if items:
+                    save(f"items-backup-{datetime.now():%Y%m%d-%H%M%S}", items)
+                save("items", [])
+                save("digests", {})
+            return {"ok": True}
+        m = re.fullmatch(r"/api/items/([\w-]+)", path)
+        if m and method in ("PUT", "DELETE"):
+            iid = m.group(1)
+            with LOCK:
+                items = load("items", [])
+                idx = next((i for i, x in enumerate(items) if x.get("id") == iid), None)
+                if idx is None:
+                    raise ValueError("That item no longer exists.")
+                if method == "PUT":
+                    items[idx] = clean_item(body, items[idx])
+                    save("items", items)
+                    return {"item": items[idx]}
+                removed = items.pop(idx)
+                save("items", items)
+                return {"deleted": removed["id"]}
+        if path == "/api/restore" and method == "POST":
+            incoming = body.get("items")
+            if not isinstance(incoming, list):
+                raise ValueError("That file doesn't look like a Daybook backup.")
+            with LOCK:
+                items = load("items", [])
+                if items:
+                    save(f"items-backup-{datetime.now():%Y%m%d-%H%M%S}", items)
+                existing = {x["id"]: x for x in items}
+                for x in incoming:
+                    it = clean_item(x, existing.get(x.get("id")))
+                    existing[it["id"]] = it
+                save("items", list(existing.values()))
+            return {"ok": True, "count": len(incoming)}
+
+        # ---- settings
+        if path == "/api/settings" and method == "PUT":
+            if "api_key" in body:
+                self._local_only()
+            with LOCK:
+                s = get_settings()
+                for k in ("name", "location", "units", "model", "auto_briefing", "week_starts_monday"):
+                    if k in body:
+                        s[k] = body[k]
+                if "api_key" in body:
+                    s["api_key"] = (body["api_key"] or "").strip()
+                save("settings", s)
+            return {**public_settings(), "is_local": self.is_local}
+        if path == "/api/test-key" and method == "POST":
+            return test_key()
+
+        # ---- phone access (computer only)
+        if path == "/api/phone" and method == "POST":
+            self._local_only()
+            with LOCK:
+                s = get_settings()
+                code = str(body.get("passcode") or "").strip()
+                if code:
+                    if len(code) < 6:
+                        raise ValueError("Use at least 6 characters for your passcode.")
+                    s["passcode_salt"] = secrets.token_hex(16)
+                    s["passcode_hash"] = hash_passcode(code, s["passcode_salt"])
+                    save("sessions", {})  # a new passcode signs out every phone
+                if "enabled" in body:
+                    if body["enabled"] and not s.get("passcode_hash"):
+                        raise ValueError("Choose a passcode first.")
+                    s["phone_access"] = bool(body["enabled"])
+                save("settings", s)
+            restarting = bind_host() != SERVER.get("host")
+            if restarting:
+                schedule_restart()
+            return {**phone_status(), "restarting": restarting}
+        if path == "/api/phone/signout-all" and method == "POST":
+            self._local_only()
+            with LOCK:
+                save("sessions", {})
+            return phone_status()
+
+        # ---- Canvas
+        if path == "/api/canvas" and method == "POST":
+            self._local_only()
+            url = check_canvas_url(body.get("url"))
+            with LOCK:
+                s = get_settings()
+                old = s.get("canvas_feed_url", "")
+                s["canvas_feed_url"] = url
+                save("settings", s)
+            try:
+                return canvas_sync()
+            except Exception:
+                with LOCK:
+                    s = get_settings()
+                    s["canvas_feed_url"] = old
+                    save("settings", s)
+                raise
+        if path == "/api/canvas/sync" and method == "POST":
+            return canvas_sync()
+        if path == "/api/canvas/courses" and method == "POST":
+            hidden = [str(c) for c in (body.get("hidden") or []) if str(c).strip()]
+            with LOCK:
+                s = get_settings()
+                s["canvas_hidden"] = hidden
+                save("settings", s)
+            return canvas_sync()
+        if path == "/api/canvas/disconnect" and method == "POST":
+            self._local_only()
+            removed = 0
+            with LOCK:
+                s = get_settings()
+                s["canvas_feed_url"] = ""
+                s["canvas_last_sync"] = ""
+                s["canvas_last_result"] = ""
+                s["canvas_courses"] = []
+                save("settings", s)
+                if body.get("remove_items"):
+                    items = load("items", [])
+                    keep = [it for it in items if not str(it.get("ext_id", "")).startswith("canvas:")]
+                    removed = len(items) - len(keep)
+                    save("items", keep)
+            return {"ok": True, "removed": removed}
+
+        # ---- AI
+        if path == "/api/extract" and method == "POST":
+            return extract_items(body)
+        if path == "/api/digest" and method == "POST":
+            return make_digest(body)
+        return None
+
+
+class DaybookServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+    exclusive = True  # on Windows, refuse to share the port with a second copy of the app
+
+    def server_bind(self):
+        if os.name == "nt" and self.exclusive and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def banner(host):
+    print("=" * 60)
+    print(f"  Daybook is running at http://localhost:{PORT}/")
+    if host == "0.0.0.0":
+        addrs = network_addresses()
+        if addrs:
+            print("  Phone access is ON. On your phone open:")
+            for a in addrs:
+                print(f"     http://{a['ip']}:{PORT}/   ({a['label'].split(' (')[0].split(' - ')[0]})")
+    print("  Keep this window open while you use the app.")
+    print("  Close it (or press Ctrl+C) to stop.")
+    if anthropic is None:
+        print("  NOTE: 'anthropic' library missing - AI features off.")
+    print("=" * 60, flush=True)
+
+
+def main():
+    DATA.mkdir(exist_ok=True)
+    first = True
+    try:
+        while True:
+            host = bind_host()
+            httpd = None
+            for _ in range(1 if first else 40):
+                try:
+                    DaybookServer.exclusive = first
+                    httpd = DaybookServer((host, PORT), Handler)
+                    break
+                except OSError:
+                    if first:
+                        break
+                    time.sleep(0.5)
+            if httpd is None:
+                if first:
+                    url = f"http://localhost:{PORT}/"
+                    print(f"Daybook already seems to be running. Opening {url}")
+                    webbrowser.open(url)
+                    return
+                print("Couldn't switch network mode - staying on this computer only.")
+                host = HOST
+                httpd = DaybookServer((host, PORT), Handler)
+            SERVER.update(httpd=httpd, host=host, restart=False)
+            banner(host)
+            if first:
+                if "--no-browser" not in sys.argv:
+                    threading.Timer(0.8, lambda: webbrowser.open(f"http://localhost:{PORT}/")).start()
+                threading.Thread(target=canvas_background_loop, daemon=True).start()
+            first = False
+            httpd.serve_forever()
+            httpd.server_close()
+            if not SERVER["restart"]:
+                break
+            print("Switching network mode...", flush=True)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
