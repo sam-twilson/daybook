@@ -68,7 +68,7 @@ After that:
 - Class meetings show as "COURSE class", multi-day events (like breaks) are joined into one item, and course codes are shortened (e.g. "ISE 4230").
 - Too much clutter? In **Settings → Canvas**, untick calendars you don't want (like a department or club calendar).
 - Treat the feed link like a password: anyone who has it can see your Canvas calendar.
-- Tip: with AI turned on, open a big Canvas assignment and paste its instructions into **+ Add** to get prep steps planned out for you.
+- Tip: click **✨ Plan** next to any Canvas assignment, test or project to get a work plan for it (see section 6).
 
 ## 5. Use it on your phone
 
@@ -94,7 +94,65 @@ to the same account on both. A second "Tailscale" address and QR code will show 
 - To stop your computer from sleeping: **Settings → System → Power → Screen and sleep**, then set sleep to **Never** when plugged in.
 - Locked out after wrong passcodes? Wait 10 minutes, or close and re-run `start.bat`.
 
-## 6. Using it
+## 6. ✨ Plan it: AI work plans (needs AI turned on)
+
+Click **✨ Plan** next to a test, assignment or project in the **Tracker**, in Today's **Coming up**, or in the item's editor.
+
+1. **Tell Daybook about it.** Paste the instructions or rubric, or describe it in your own words: what it covers,
+   who's on your team, where you're weak, when you want it finished.
+2. **Add files:** the assignment PDF, rubric, study guide, slides, a screenshot of the Canvas page, or a photo of a handout.
+   On a computer you can also paste a screenshot with **Ctrl+V**.
+3. Choose the hours you're willing to work (for example 8 AM–10 PM) and, if you like, a daily maximum.
+4. Click **Make my plan**. Daybook reads everything, *plus your calendar* (classes, events, other deadlines and sessions
+   you've already planned), and gives you:
+   - **What it's asking** in plain words, plus a **checklist** of requirements.
+   - An **hour estimate** and **work sessions with times**, placed in your free gaps, spread out before the due date.
+   - What to have ready, tips, and questions worth asking your instructor.
+5. Change anything (dates, times, lengths, untick sessions), then **Save plan**.
+
+Your notes and files are saved on the item, so **Re-plan** later (after you add more context, or when things change) uses them again.
+Sessions show up on **Today → Your plan for today** (with "now" and "in 45 min" labels) and in the **week view** as dashed blocks,
+and they're included in your morning briefing. A plan costs well under 1¢ with Claude Haiku 5.5, and a few cents with Opus 5.5.
+
+## 7. Phone notifications (ntfy)
+
+In **Settings → Phone notifications**, click **Set up notifications**, then:
+
+1. Install the free **ntfy** app on your phone ([iPhone](https://apps.apple.com/app/ntfy/id1625396347) · [Android](https://play.google.com/store/apps/details?id=io.heckel.ntfy)).
+2. In the app tap **+** and subscribe to the topic name shown in Settings (it starts with `daybook-`).
+3. Click **Send a test**.
+
+You'll get:
+- A **morning summary** (default 7:00): weather, today's schedule, work sessions, what's coming up, and anything overdue.
+- An **evening heads-up** (default 7:00 PM) about tomorrow's tests, deadlines and appointments, with what to bring.
+- **Reminders:** 1 hour before tests, appointments and events; 2 hours before timed deadlines; and when a planned work session starts.
+
+Each one can be turned off, and the times can be changed.
+
+What it shares: messages go through ntfy's free public relay (ntfy.sh) to your private, randomly named channel. Anyone who knew
+that name could read them, so keep it to yourself. You can switch to a new channel any time. Turn on **Private mode** to send
+only counts ("2 things today, 1 deadline soon") with no titles. Your computer sends these, so it needs to be on with Daybook running (see section 8).
+
+## 8. Run it automatically, and backups
+
+In **Settings → This computer**:
+
+- **Start Daybook automatically when I sign in to Windows.** This adds a "Daybook" shortcut to your Windows Startup folder.
+  Each time you sign in, Daybook starts quietly in the background, with no black window. Here's what that means:
+  - Your phone, Canvas syncing, backups and notifications work whenever the computer is on and you're signed in.
+  - It uses about 40–60 MB of memory and almost no processor time while idle.
+  - With phone access on, Daybook is reachable (with your passcode) over your Wi-Fi or Tailscale whenever the computer is on.
+  - Sleep or shutdown pauses everything. Reminders that are still relevant go out when the computer wakes.
+  - There's no window, so use **Restart** / **Stop** on this card. Messages are written to `data\daybook.log`.
+  - To undo, untick the box. It also shows in Task Manager → Startup apps as "pythonw".
+- **Daily backups** happen automatically. Daybook copies your items, settings and attached files into
+  `data\backups\<date>` and keeps 14 days. Use **Back up now** and **Open backups folder** when you need them.
+  - Optional: **Also keep a copy of my items in OneDrive.** This protects you if your computer dies. Only your items are copied,
+    never your settings, API key, Canvas link or passcode. Since it's your school OneDrive, move the copies before you graduate.
+  - To restore: **Import & export → Restore from backup…**, then pick `items.json` from a dated backup folder.
+- **After an update:** click **Restart Daybook** (in background mode), or close the start.bat window and run it again.
+
+## 9. Using it
 
 | Tab | What it's for |
 |---|---|
@@ -110,17 +168,17 @@ to the same account on both. A second "Tailscale" address and QR code will show 
 - School or Google calendar: export an `.ics` file and drop it into the Add tab. This works without AI.
 - Big assignments and tests get **prep steps** spread out before the due date. They show up on the Today page on the day you should do them.
 
-## 7. Make it your morning routine
+## 10. Make it your morning routine
 
+- Turn on auto-start (section 8) and bookmark **http://localhost:8765** in your browser, or set it as your browser's home page.
 - **Desktop shortcut:** right-click `start.bat` → *Show more options* → *Send to* → *Desktop (create shortcut)*.
-- **Open automatically when you log in:** press **Win + R**, type `shell:startup`, press Enter,
-  and put a shortcut to `start.bat` in the folder that opens.
-- **Already running?** Just bookmark **http://localhost:8765**. Running `start.bat` again just opens the page.
-- On your phone, tap the Daybook icon on your home screen (see section 5).
+  Running `start.bat` while Daybook is already running just opens the page.
+- On your phone, tap the Daybook icon on your home screen (section 5), and let the 7:00 summary come to you (section 7).
 
-## 8. Your data
+## 11. Your data
 
-- Everything lives in the `data` folder: `items.json` (your stuff), `settings.json`, `digests.json`, and `sessions.json` (signed-in phones).
+- Everything lives in the `data` folder: `items.json` (your stuff), `settings.json`, `digests.json`, `sessions.json` (signed-in phones),
+  `files\` (files attached to plans), `backups\` (daily backups) and `notify_log.json` (which reminders were already sent).
 - **Settings → Download backup** saves everything into one file. Do this now and then.
 - **Settings → Export .ics** lets you load your Daybook into Google Calendar, Outlook or Apple Calendar.
 - "Delete all items" and "Restore" both save a safety copy in `data` first.
@@ -133,12 +191,26 @@ server.py          the app's engine (storage + talks to Claude)
 web/               the app's screens (HTML, CSS, JavaScript, icons)
 requirements.txt   Python libraries it needs
 .venv/             private Python setup (created automatically)
-data/              YOUR data (created on first run)
+data/              YOUR data (created on first run; never included in version history)
+.git/              version history of the app's code (see below)
 ```
+
+## Version history
+
+The app's code is tracked with **git**, so every change is a saved checkpoint that can be undone. Your `data` folder
+(items, API key, Canvas link, passcode) and `.venv` are deliberately **excluded**.
+
+- See the history: open a terminal in this folder and run `git log --oneline`.
+- Undo uncommitted code changes to a file: `git restore server.py`.
+- Go back to an earlier version of everything: `git log --oneline`, then `git checkout <id> -- .` (and restart Daybook).
+
+Each time Claude changes the app, it saves a new checkpoint with a description of what changed.
 
 ## Troubleshooting
 
-- **Page says it can't reach the server:** the black `start.bat` window was closed. Run `start.bat` again.
+- **Page says it can't reach the server:** Daybook isn't running (the start.bat window was closed, it was stopped, or the computer just woke up). Run `start.bat` again.
+- **No notifications:** check the computer is on and Daybook is running, the ntfy app is subscribed to the exact topic name, and phone notifications are allowed for ntfy. Use **Send a test**.
+- **Plan it says no API key:** add one in Settings → AI. Your notes and files are kept on the item in the meantime.
 - **"API key was rejected":** paste the key again in Settings (no spaces), or create a new one.
 - **"Out of credits":** add credit in the Anthropic Console under Billing.
 - **Weather not showing:** set your location in Settings. Weather comes from Open-Meteo (free, no key needed).

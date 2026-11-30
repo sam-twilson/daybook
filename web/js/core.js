@@ -114,7 +114,7 @@ export const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 export function fmtTime(hhmm) {
-  if (!hhmm) return '';
+  if (!hhmm || !/^([01]\d|2[0-3]):[0-5]\d$/.test(hhmm)) return '';
   let [h, m] = hhmm.split(':').map(Number);
   if (h === 23 && m === 59) return '11:59 PM';
   const ap = h >= 12 ? 'PM' : 'AM';
