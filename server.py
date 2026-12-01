@@ -83,6 +83,9 @@ DEFAULT_SETTINGS = {
     "location": None,  # {"name": "...", "lat": .., "lon": ..}
     "units": "fahrenheit",
     "model": DEFAULT_MODEL,
+    "model_extract": "",  # "" = use the main model
+    "model_digest": "",
+    "model_plan": "",
     "auto_briefing": True,
     "api_key": "",
     "week_starts_monday": False,
@@ -600,14 +603,21 @@ class AIError(Exception):
     pass
 
 
-def ask_claude(system, content, schema, effort="medium", max_tokens=16000):
+def model_for(task=None):
+    """The model chosen for a task (reading, briefing, plans), or the main one."""
+    s = get_settings()
+    m = (s.get(f"model_{task}") if task else "") or s.get("model") or DEFAULT_MODEL
+    return m if m in PRICING else DEFAULT_MODEL
+
+
+def ask_claude(system, content, schema, effort="medium", max_tokens=16000, task=None):
     """One structured-output call to Claude. Returns (parsed_json, usage_info)."""
     if anthropic is None:
         raise AIError("The 'anthropic' Python library isn't installed. Run start.bat again to install it.")
     key = api_key()
     if not key:
         raise AIError("No Claude API key yet. Add one in Settings to turn on AI features.")
-    model = get_settings().get("model") or DEFAULT_MODEL
+    model = model_for(task)
     client = anthropic.Anthropic(api_key=key, timeout=180.0)
 
     params = dict(
@@ -781,7 +791,7 @@ def extract_items(body):
             raise AIError(" ".join(n for n in notes if n) or "Nothing readable was provided.")
         blocks.insert(0, {"type": "text", "text": intro})
         blocks.append({"type": "text", "text": "Extract the items to track."})
-        data, usage = ask_claude(EXTRACT_SYSTEM, blocks, EXTRACT_SCHEMA, effort="medium")
+        data, usage = ask_claude(EXTRACT_SYSTEM, blocks, EXTRACT_SCHEMA, effort="medium", task="extract")
         for it in data.get("items", []):
             it["source"] = "ai"
         result["items"] += data.get("items", [])
@@ -863,7 +873,7 @@ def make_digest(body):
         name = get_settings().get("name") or ""
         payload = {"date": date_key, "reader_name": name, "schedule": schedule, "weather": weather}
         content = [{"type": "text", "text": "Write the briefing for this day. Data:\n" + json.dumps(payload, indent=1)}]
-        data, usage = ask_claude(DIGEST_SYSTEM, content, DIGEST_SCHEMA, effort="low", max_tokens=8000)
+        data, usage = ask_claude(DIGEST_SYSTEM, content, DIGEST_SCHEMA, effort="low", max_tokens=8000, task="digest")
         gen_at = datetime.now().isoformat(timespec="minutes")
         with LOCK:
             digests = load("digests", {})
@@ -991,7 +1001,7 @@ def make_plan(body):
                    + schedule_text(items, today, due, exclude_id=iid)})
     blocks.append({"type": "text", "text": "Make the plan."})
 
-    data, usage = ask_claude(PLAN_SYSTEM, blocks, PLAN_SCHEMA, effort="medium", max_tokens=16000)
+    data, usage = ask_claude(PLAN_SYSTEM, blocks, PLAN_SCHEMA, effort="medium", max_tokens=16000, task="plan")
 
     # Keep sessions sane: inside today..due, valid times, sensible lengths.
     steps = []
@@ -2222,7 +2232,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self._local_only()
             with LOCK:
                 s = get_settings()
-                for k in ("name", "location", "units", "model", "auto_briefing", "week_starts_monday"):
+                for k in ("model", "model_extract", "model_digest", "model_plan"):
+                    if k in body and body[k] not in PRICING and not (k != "model" and body[k] == ""):
+                        raise ValueError("Unknown model.")
+                for k in ("name", "location", "units", "model", "model_extract", "model_digest", "model_plan",
+                          "auto_briefing", "week_starts_monday"):
                     if k in body:
                         s[k] = body[k]
                 if "api_key" in body:

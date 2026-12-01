@@ -155,7 +155,7 @@ function drawButtons() {
   const onlyIcs = attachments.length && attachments.every((a) => a.name.toLowerCase().endsWith('.ics'));
   go.disabled = busy;
   go.innerHTML = busy ? '<span class="spinner"></span> Reading…' : ai || onlyIcs ? '✨ Understand' : 'Add from text';
-  note.innerHTML = ai ? `AI: ${esc(modelName(state.settings.model))}` : 'Basic mode (no AI key). <a href="#settings">Turn on AI</a> to read screenshots, emails & files.';
+  note.innerHTML = ai ? `AI: ${esc(modelName(state.settings.model_extract || state.settings.model))}` : 'Basic mode (no AI key). <a href="#settings">Turn on AI</a> to read screenshots, emails & files.';
 }
 
 const modelName = (m) => ({ 'claude-opus-5-5': 'Claude Opus 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'claude-haiku-5-5': 'Claude Haiku 5.5' }[m] || m);

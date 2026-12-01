@@ -18,6 +18,18 @@ const MODELS = [
   ['claude-haiku-5-5', 'Claude Haiku 5.5 — cheapest, fine for simple text'],
 ];
 
+const SHORT = {
+  'claude-opus-5-5': 'Opus 5.5 — smartest, priciest',
+  'claude-sonnet-5-5': 'Sonnet 5.5 — smart, mid-price',
+  'claude-haiku-5-5': 'Haiku 5.5 — cheapest',
+};
+// [setting, label, tip]
+const TASKS = [
+  ['model_extract', 'Reading (+ Add: screenshots, emails, files, text)', '— Haiku is usually fine; Sonnet for messy screenshots'],
+  ['model_digest', 'Morning briefing', '— runs daily, so cheap adds up least'],
+  ['model_plan', 'Plan it (work plans)', '— the hardest task; Sonnet or Opus plan best'],
+];
+
 export function renderSettings() {
   if (!root) return;
   const s = state.settings;
@@ -91,9 +103,19 @@ export function renderSettings() {
           <input name="api_key" type="password" autocomplete="off" placeholder="${s.has_api_key ? 'Paste a new key to replace it' : 'sk-ant-…'}"></label>
         <p class="hint">Get one at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com → API keys</a> (you'll need to add a few dollars of credit). The key is stored only in <code>data/settings.json</code> on this computer.</p>`
           : `<p class="small">API key: ${s.has_api_key || s.env_api_key ? 'saved on your computer ✓' : 'not set — add it on your computer.'}</p>`}
-        <label class="field"><span>Model</span>
+        <label class="field"><span>Main model</span>
           <select name="model">${MODELS.map(([v, l]) => `<option value="${v}" ${s.model === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-        <label class="check"><input type="checkbox" name="auto_briefing" ${s.auto_briefing ? 'checked' : ''}> Write my briefing automatically when I open the app each day (about 1–3¢/day)</label>
+        <div class="sys-block">
+          <b class="small">Model for each task</b>
+          <p class="muted small">Use a cheaper model where it's good enough and a smarter one where it matters. "Same as main" follows the main model above.</p>
+          ${TASKS.map(([k, label, tip]) => `
+          <label class="field"><span>${label} <em class="muted">${tip}</em></span>
+            <select name="${k}">
+              <option value="" ${!s[k] ? 'selected' : ''}>Same as main model</option>
+              ${MODELS.map(([v]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${SHORT[v]}</option>`).join('')}
+            </select></label>`).join('')}
+        </div>
+        <label class="check"><input type="checkbox" name="auto_briefing" ${s.auto_briefing ? 'checked' : ''}> Write my briefing automatically when I open the app each day (under 1¢/day with Haiku, about 1–3¢ with Opus)</label>
         <div class="btn-row">
           <button class="btn btn-primary" type="submit">Save</button>
           <button class="btn" type="button" data-a="test" ${s.ai_ready ? '' : 'disabled'}>Test connection</button>
@@ -552,7 +574,8 @@ async function onSubmit(e) {
     }
     if (kind === 'ai') {
       const patch = { model: form.model.value, auto_briefing: form.auto_briefing.checked };
-      const key = form.api_key.value.trim();
+      for (const [k] of TASKS) patch[k] = form.elements.namedItem(k).value;
+      const key = (form.elements.namedItem('api_key')?.value || '').trim();
       if (key) {
         if (!key.startsWith('sk-ant-')) return toast("That doesn't look like an Anthropic API key (they start with sk-ant-).", 'error');
         patch.api_key = key;

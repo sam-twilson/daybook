@@ -41,13 +41,15 @@ Without AI, Daybook still works fully. You can add things by hand, and it unders
 How to get a key:
 
 1. Go to **https://console.anthropic.com** and create an account.
-2. Go to **Billing** and add credit. $5 lasts a long time: reading one screenshot is roughly 2 to 5 cents,
-   and a daily briefing is about 1 to 3 cents with the default model.
+2. Go to **Billing** and add credit. $5 lasts a long time: with Claude Haiku 5.5, a screenshot or a daily briefing
+   costs about a tenth of a cent (Opus 5.5: roughly 2 to 5 cents for a screenshot, 1 to 3 cents for a briefing).
 3. Go to **Settings → API keys → Create key**, then copy it (it starts with `sk-ant-`).
 4. In Daybook, open **Settings → AI**, paste the key, and click **Save**. It runs a quick test automatically.
 
 Tips:
-- Want it cheaper? In Settings, switch the model to **Claude Sonnet 5.5** (about half the price) or **Claude Haiku 5.5** (the cheapest).
+- **Pick a model per task** in Settings → AI → *Model for each task*: reading (+ Add), the morning briefing, and Plan it can
+  each use a different model, or "Same as main model". A good mix: Haiku 5.5 for reading and the briefing, Sonnet 5.5 or Opus 5.5
+  for Plan it (the hardest job). Prices per million tokens in/out: Haiku $0.10/$0.50, Sonnet $2/$10, Opus $4/$20.
 - In the Anthropic Console, set a **monthly spend limit** so there are never surprises.
 - Your key is stored only in `data/settings.json` on this computer. Don't share that file.
 
