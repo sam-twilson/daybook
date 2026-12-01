@@ -3,13 +3,13 @@
 // it shows the last saved copy of the app and your items instead, marked as offline.
 // Browsers only allow this on a secure (https) address or on the computer itself.
 
-const CACHE = 'daybook-offline-v1';
+const CACHE = 'daybook-offline-v2';
 const SHELL = [
   '/', '/styles.css', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/apple-touch-icon.png',
   '/js/app.js', '/js/core.js', '/js/today.js', '/js/calendar.js', '/js/tracker.js', '/js/add.js',
-  '/js/settings.js', '/js/editor.js', '/js/plan.js', '/js/parser.js', '/js/weather.js', '/js/ask.js',
+  '/js/settings.js', '/js/editor.js', '/js/plan.js', '/js/parser.js', '/js/weather.js', '/js/ask.js', '/js/history.js',
 ];
-const SAVED_API = ['/api/items', '/api/settings'];
+const SAVED_API = ['/api/items', '/api/settings', '/api/week'];
 const NEVER = ['/login', '/logout', '/feed/', '/share/', '/sw.js'];
 const TIMEOUT_MS = 7000;
 

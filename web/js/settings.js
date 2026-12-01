@@ -2,6 +2,7 @@
 import { state, api, esc, toast, saveSettings, loadAll, emit, downloadFile, confirmDialog, money, todayYmd, isRepeating } from './core.js';
 import { searchCity, currentPosition } from './weather.js';
 import { attachFiles } from './add.js';
+import { openHistory } from './history.js';
 
 let root = null;
 
@@ -29,6 +30,7 @@ const TASKS = [
   ['model_digest', 'Morning briefing', '— runs daily, so cheap adds up least'],
   ['model_plan', 'Plan it (work plans)', '— the hardest task; Sonnet or Opus plan best'],
   ['model_ask', 'Ask Daybook (chat)', '— Haiku handles questions; Sonnet is better at rearranging your week'],
+  ['model_week', 'Sunday week plan', '— once a week, so Sonnet costs only a few cents'],
 ];
 
 export function renderSettings() {
@@ -40,6 +42,18 @@ export function renderSettings() {
       : '📱 You\'re on your phone. Some settings can only be changed on your computer. <a href="/logout">Sign out of this phone</a>'}</p></div></div>
 
     <div class="settings-grid">
+      <div class="card" id="health-card">
+        <h2>🩺 Health</h2>
+        <div class="health-body"><div class="loading"><span class="spinner"></span> Checking…</div></div>
+      </div>
+
+      <div class="card">
+        <h2>🕘 Recent changes</h2>
+        <p class="muted small">Everything that changed your items in the last 30 days (by you, Ask, Plan it, Canvas or your calendars), with <b>Undo</b>.
+          Deleted items and their files are kept for 30 days so they can come back.</p>
+        <button class="btn" data-a="history">View recent changes</button>
+      </div>
+
       <form class="card" data-form="profile">
         <h2>You</h2>
         <label class="field"><span>Your first name (for the greeting)</span>
@@ -124,6 +138,11 @@ export function renderSettings() {
               ${MODELS.map(([v]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${SHORT[v]}</option>`).join('')}
             </select></label>`).join('')}
         </div>
+        <div class="sys-block">
+          <label class="check"><input type="checkbox" name="week_plan_on" ${s.week_plan_on ? 'checked' : ''}>
+            <b>Sunday week plan</b>: every Sunday at <input type="time" name="week_plan_time" value="${esc(s.week_plan_time || '18:00')}">, preview the coming week
+            (busy days, what to start early) on the Today tab${s.notify_enabled ? ' and in a notification' : ''}. About 1–5¢ a week.</label>
+        </div>
         <div class="sys-block usage-block"><b class="small">💵 AI spending</b><div class="usage-body muted small">Loading…</div></div>
         <label class="check"><input type="checkbox" name="auto_briefing" ${s.auto_briefing ? 'checked' : ''}> Write my briefing automatically when I open the app each day (under 1¢/day with Haiku, about 1–3¢ with Opus)</label>
         <div class="btn-row">
@@ -156,6 +175,28 @@ export function renderSettings() {
     </div>`;
   if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); loadFeed(); loadShare(); }
   loadUsage();
+  loadHealth();
+}
+
+// ------------------------------------------------------------------ health check
+
+const HEALTH_ICON = { ok: '✅', warn: '⚠️', error: '❌', off: '⚪' };
+
+async function loadHealth() {
+  const body = root.querySelector('.health-body');
+  if (!body) return;
+  try {
+    const h = await api('/api/health');
+    root.querySelector('#health-card h2').innerHTML = `🩺 Health ${h.problems
+      ? `<span class="pill pill-warn">${h.problems} to look at</span>` : '<span class="pill pill-live">All good</span>'}`;
+    body.innerHTML = `
+      <ul class="health-list">${h.checks.map((c) => `
+        <li class="health-${c.status}"><span class="hi">${HEALTH_ICON[c.status]}</span>
+          <div><b>${esc(c.label)}</b> <span class="small">${esc(c.detail)}</span>
+          ${c.fix && c.status !== 'ok' ? `<div class="muted small">→ ${esc(c.fix)}</div>` : ''}</div></li>`).join('')}</ul>
+      <p class="muted tiny">${state.settings.notify_enabled ? 'If something important stays broken, Daybook sends one notification a day about it.' : 'Turn on Phone notifications to be told when something breaks.'}
+        <button class="linkish" data-a="health-refresh">Check again</button></p>`;
+  } catch (err) { body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`; }
 }
 
 // ------------------------------------------------------------------ AI spending (estimate)
@@ -780,7 +821,8 @@ async function onSubmit(e) {
       renderSettings();
     }
     if (kind === 'ai') {
-      const patch = { model: form.model.value, auto_briefing: form.auto_briefing.checked };
+      const patch = { model: form.model.value, auto_briefing: form.auto_briefing.checked,
+        week_plan_on: form.week_plan_on.checked, week_plan_time: form.week_plan_time.value || '18:00' };
       for (const [k] of TASKS) patch[k] = form.elements.namedItem(k).value;
       const key = (form.elements.namedItem('api_key')?.value || '').trim();
       if (key) {
@@ -968,6 +1010,8 @@ async function onClick(e) {
         await calendarAction(calId, { remove: true }, (x) => `Removed (${x.removed} events taken out)`);
       }
     }
+    if (a === 'history') openHistory();
+    if (a === 'health-refresh') loadHealth();
     if (a === 'share-on') await setShare({ enabled: true }, 'Share link ready. Scan the code with your iPhone.');
     if (a === 'share-off') {
       if (await confirmDialog('Turn off iPhone Share? The Daybook shortcut on your phone will stop working (you can delete it in the Shortcuts app).', 'Turn off')) {

@@ -31,6 +31,8 @@ export const state = {
   items: [],
   settings: {},
   offline: null,   // null when connected; otherwise when the saved copy was made (Date)
+  changeSource: null, // who is making the current change (for the history / undo list)
+  changeGroup: null,
   inbox: [],       // things shared from the iPhone, waiting for review
 };
 
@@ -50,7 +52,11 @@ export async function api(path, { method = 'GET', body } = {}) {
   try {
     res = await fetch(path, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Daybook': '1' },
+      headers: {
+        'Content-Type': 'application/json', 'X-Daybook': '1',
+        ...(state.changeSource ? { 'X-Daybook-Source': state.changeSource } : {}),
+        ...(state.changeGroup ? { 'X-Daybook-Group': state.changeGroup } : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -75,6 +81,21 @@ export async function api(path, { method = 'GET', body } = {}) {
   try { data = await res.json(); } catch { /* empty */ }
   if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
   return data;
+}
+
+// Run some changes as one undoable group, labelled with who made them ('ask', 'plan', 'add').
+export async function asChange(source, fn) {
+  const prev = [state.changeSource, state.changeGroup];
+  state.changeSource = source;
+  state.changeGroup = Math.random().toString(36).slice(2, 12);
+  try { return await fn(state.changeGroup); } finally { [state.changeSource, state.changeGroup] = prev; }
+}
+
+export async function undoChange(group) {
+  const r = await api(`/api/history/${group}/undo`, { method: 'POST', body: {} });
+  await loadAll();
+  emit();
+  return r;
 }
 
 export async function loadAll() {

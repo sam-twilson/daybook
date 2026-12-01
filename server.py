@@ -108,6 +108,9 @@ DEFAULT_SETTINGS = {
     "model_digest": "",
     "model_plan": "",
     "model_ask": "",
+    "model_week": "",
+    "week_plan_on": True,  # Sunday "plan your week" preview
+    "week_plan_time": "18:00",
     "share_token": "",  # secret part of the iPhone Share link ("" = off)
     "auto_briefing": True,
     "api_key": "",
@@ -360,6 +363,152 @@ def stored_file_payload(item_id, meta):
     if not path.exists():
         return None
     return {"name": meta["name"], "type": meta.get("type", ""), "data": base64.b64encode(path.read_bytes()).decode()}
+
+
+# --------------------------------------------------------------------------- change history (undo)
+# Every change to your items is remembered for 30 days, grouped by what made it (you, Ask, Plan it, Canvas...),
+# so any change can be undone. Files of deleted items wait in data/trash for 30 days for the same reason.
+
+HISTORY_KEEP = 600
+HISTORY_DAYS = 30
+SYNC_SOURCES = ("canvas", "calendar")
+_IGNORE_KEYS = {"updated_at"}
+
+
+def _same(a, b):
+    if a is None or b is None:
+        return a is b
+    return {k: v for k, v in a.items() if k not in _IGNORE_KEYS} == {k: v for k, v in b.items() if k not in _IGNORE_KEYS}
+
+
+def record_history(source, pairs, group=None, label=""):
+    """pairs = [(before or None, after or None)]. Call while holding LOCK."""
+    pairs = [(b, a) for b, a in pairs if not _same(b, a)]
+    if not pairs:
+        return None
+    hist = load("history", [])
+    g = group or uuid.uuid4().hex[:10]
+    now = datetime.now().isoformat(timespec="seconds")
+    for b, a in pairs:
+        it = a or b
+        hist.append({"id": uuid.uuid4().hex[:10], "group": g, "at": now, "source": source, "label": label,
+                     "op": "add" if b is None else "delete" if a is None else "update",
+                     "item_id": it.get("id"), "title": it.get("title", ""), "before": b, "after": a})
+    cutoff = (datetime.now() - timedelta(days=HISTORY_DAYS)).isoformat(timespec="seconds")
+    hist = [h for h in hist if h["at"] >= cutoff][-HISTORY_KEEP:]
+    save("history", hist)
+    return g
+
+
+FIELD_NAMES = {"title": "title", "date": "date", "end_date": "end date", "start_time": "time", "end_time": "end time",
+               "done": "done", "type": "type", "location": "place", "description": "notes", "subtasks": "work sessions",
+               "resources": "bring-list", "priority": "priority", "repeat": "repeat", "plan": "plan", "category": "category",
+               "files": "files", "all_day": "all-day"}
+
+
+def _changed_fields(b, a):
+    return [FIELD_NAMES[k] for k in FIELD_NAMES if (b or {}).get(k) != (a or {}).get(k)]
+
+
+def history_groups(limit=60):
+    hist = load("history", [])
+    with LOCK:
+        current = {it["id"]: it for it in load("items", [])}
+    groups, order = {}, []
+    for h in reversed(hist):
+        g = groups.get(h["group"])
+        if g is None:
+            g = groups[h["group"]] = {"group": h["group"], "at": h["at"], "source": h["source"], "label": h.get("label", ""),
+                                      "undone": False, "changed_since": False, "entries": []}
+            order.append(h["group"])
+        g["undone"] = g["undone"] or bool(h.get("undone"))
+        cur = current.get(h["item_id"])
+        if h["op"] == "delete":
+            changed = cur is not None
+        else:
+            changed = not _same(cur, h["after"]) if h["after"] is not None else cur is not None
+        g["changed_since"] = g["changed_since"] or changed
+        g["entries"].append({"op": h["op"], "title": h["title"], "item_id": h["item_id"],
+                             "fields": _changed_fields(h["before"], h["after"]) if h["op"] == "update" else [],
+                             "when": ((h["after"] or h["before"] or {}).get("date") or "")})
+    out = []
+    for gid in order[:limit]:
+        g = groups[gid]
+        g["can_undo"] = not g["undone"] and g["source"] not in SYNC_SOURCES and g["source"] != "undo"
+        out.append(g)
+    return out
+
+
+def _trash_dir(item_id):
+    return DATA / "trash" / re.sub(r"[^\w-]", "", str(item_id))
+
+
+def trash_item_files(item_id):
+    src = item_files_dir(item_id)
+    if src.is_dir():
+        dest = _trash_dir(item_id)
+        shutil.rmtree(dest, ignore_errors=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+
+
+def restore_item_files(item_id):
+    src = _trash_dir(item_id)
+    if src.is_dir() and not item_files_dir(item_id).exists():
+        item_files_dir(item_id).parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(item_files_dir(item_id)))
+
+
+def empty_old_trash():
+    root = DATA / "trash"
+    if root.is_dir():
+        for d in root.iterdir():
+            if d.is_dir() and time.time() - d.stat().st_mtime > HISTORY_DAYS * 86400:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+def undo_group(gid):
+    with LOCK:
+        hist = load("history", [])
+        entries = [h for h in hist if h["group"] == gid]
+        if not entries:
+            raise ValueError("That change is too old to undo.")
+        if any(h.get("undone") for h in entries):
+            raise ValueError("That was already undone.")
+        items = load("items", [])
+        by_id = {it["id"]: i for i, it in enumerate(items)}
+        pairs = []
+        for h in reversed(entries):
+            i = by_id.get(h["item_id"])
+            cur = items[i] if i is not None else None
+            if h["op"] == "add":
+                if cur is not None:
+                    pairs.append((cur, None))
+                    items[i] = None
+                    trash_item_files(h["item_id"])
+            elif h["op"] == "update":
+                restored = dict(h["before"])
+                restored["updated_at"] = datetime.now().isoformat(timespec="seconds")
+                pairs.append((cur, restored))
+                if i is not None:
+                    items[i] = restored
+                else:
+                    items.append(restored)
+                    by_id[restored["id"]] = len(items) - 1
+            else:  # delete -> bring it back
+                if cur is None:
+                    items.append(h["before"])
+                    by_id[h["item_id"]] = len(items) - 1
+                    pairs.append((None, h["before"]))
+                    restore_item_files(h["item_id"])
+        items = [it for it in items if it is not None]
+        save("items", items)
+        for h in hist:
+            if h["group"] == gid:
+                h["undone"] = True
+        save("history", hist)
+        record_history("undo", pairs, label="Undo")
+    return {"ok": True, "changes": len(pairs)}
 
 
 # --------------------------------------------------------------------------- recurrence (same rules as the app)
@@ -638,6 +787,16 @@ def model_for(task=None):
 
 def ask_claude(system, content, schema, effort="medium", max_tokens=16000, task=None):
     """One structured-output call to Claude. Returns (parsed_json, usage_info)."""
+    try:
+        out = _ask_claude(system, content, schema, effort, max_tokens, task)
+        record_job("ai", True)
+        return out
+    except AIError as e:
+        record_job("ai", False, str(e))
+        raise
+
+
+def _ask_claude(system, content, schema, effort="medium", max_tokens=16000, task=None):
     if anthropic is None:
         raise AIError("The 'anthropic' Python library isn't installed. Run start.bat again to install it.")
     key = api_key()
@@ -704,7 +863,7 @@ def ask_claude(system, content, schema, effort="medium", max_tokens=16000, task=
 
 USAGE_LOCK = threading.Lock()
 USAGE_TASKS = {"extract": "Reading (+ Add & iPhone Share)", "digest": "Morning briefing", "plan": "Plan it",
-               "ask": "Ask Daybook", "other": "Connection tests"}
+               "ask": "Ask Daybook", "week": "Sunday week plan", "other": "Connection tests"}
 
 
 def record_usage(task, model, in_tok, out_tok, cost):
@@ -1215,6 +1374,132 @@ def ask_daybook(body):
     return {"reply": data.get("reply") or "", "actions": good, "usage": usage}
 
 
+WEEK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "headline": _str("One short, specific line about the week, e.g. 'Exam-heavy week: ISE 4210 on Thu, paper due Fri'."),
+        "overview": _str("2-3 sentences: what matters most and how to approach the week."),
+        "days": {"type": "array", "description": "One entry per day in the range, in order.", "items": {
+            "type": "object",
+            "properties": {"date": _str("YYYY-MM-DD"), "load": {"type": "string", "enum": ["light", "moderate", "heavy"]},
+                           "summary": _str("Short: the key things that day, and what to use free time for.")},
+            "required": ["date", "load", "summary"], "additionalProperties": False}},
+        "start_early": {"type": "array", "description": "Up to 5 things to start before their due week gets busy.", "items": {
+            "type": "object",
+            "properties": {"item_id": _str("Id of the item, from the data."), "title": _str(), "why": _str(),
+                           "next_step": _str("A small concrete first step and when to do it.")},
+            "required": ["item_id", "title", "why", "next_step"], "additionalProperties": False}},
+        "watch_out": {"type": "array", "items": {"type": "string"},
+                      "description": "Clashes, back-to-back crunches, things with no plan yet, early starts. Empty if none."},
+    },
+    "required": ["headline", "overview", "days", "start_early", "watch_out"],
+    "additionalProperties": False,
+}
+
+WEEK_SYSTEM = """You are a sharp, encouraging academic coach writing a student's weekly preview, read on Sunday evening (or mid-week).
+Use ONLY the data given: their calendar (classes, meetings, tests, deadlines), planned work sessions, and what's due soon after the week.
+- Rate each day's load from fixed commitments plus deadlines and planned work. Call out the heaviest days.
+- start_early: tests/projects/assignments due this week or early next week that need work before then, especially ones with no planned work sessions. Use their item ids.
+- watch_out: real problems only (two deadlines the same day, an exam right after a late meeting, a big item with no plan). Suggest using "Plan it" for big items with no plan.
+- Be concrete (days, times, course codes). Keep every string short. Never invent events."""
+
+
+def week_range(today=None):
+    """On Sunday: the coming Monday-Sunday. Otherwise: today through Sunday."""
+    today = today or date.today()
+    if today.weekday() == 6:
+        start = today + timedelta(days=1)
+    else:
+        start = today
+    end = start + timedelta(days=6 - start.weekday())
+    return start, end
+
+
+def week_key(start):
+    return (start - timedelta(days=start.weekday())).isoformat()
+
+
+def make_week(force=False, today=None):
+    start, end = week_range(today)
+    key = week_key(start)
+    with LOCK:
+        weeks = load("weekly", {})
+    if weeks.get(key) and not force:
+        return {**weeks[key], "key": key, "usage": None}
+    if not ai_ready():
+        raise AIError("The week plan needs AI. Add an API key in Settings.")
+    with LOCK:
+        items = load("items", [])
+    later = (end + timedelta(days=7)).isoformat()
+    upcoming = []
+    for it in items:
+        if it.get("done") or (it.get("repeat") or "none") != "none" or it.get("type") not in ("test", "assignment", "project"):
+            continue
+        if start.isoformat() <= it["date"] <= later or (it["date"] < start.isoformat() and it.get("type") != "test" and it["date"] >= (start - timedelta(days=14)).isoformat()):
+            open_sessions = [st for st in it.get("subtasks") or [] if not st.get("done")]
+            upcoming.append(f"- id={it['id']} | {it['type']} | {it['title']} | due {it['date']}"
+                            + (f" {it['start_time']}" if it.get("start_time") else "") + (f" | {it.get('category')}" if it.get("category") else "")
+                            + (f" | {len(open_sessions)} planned work sessions" if open_sessions else " | NO work planned yet")
+                            + (" | OVERDUE" if it["date"] < date.today().isoformat() else ""))
+    content = [{"type": "text", "text":
+                f"Today: {(today or date.today()).strftime('%A, %B %d, %Y')}. Week: {start.isoformat()} to {end.isoformat()}.\n\n"
+                f"Day by day (busy times, deadlines, planned work):\n{schedule_text(items, start.isoformat(), end.isoformat())}\n\n"
+                f"Tests, assignments and projects due this week, next week, or overdue:\n" + ("\n".join(upcoming) or "(none)")}]
+    data, usage = ask_claude(WEEK_SYSTEM, content, WEEK_SCHEMA, effort="medium", max_tokens=8000, task="week")
+    ids = {it["id"] for it in items}
+    data["start_early"] = [x for x in data.get("start_early") or [] if x.get("item_id") in ids][:5]
+    entry = {"generated_at": datetime.now().isoformat(timespec="minutes"), "start": start.isoformat(), "end": end.isoformat(), "data": data}
+    with LOCK:
+        weeks = load("weekly", {})
+        weeks[key] = entry
+        for old in sorted(weeks)[:-8]:
+            weeks.pop(old, None)
+        save("weekly", weeks)
+    return {**entry, "key": key, "usage": usage}
+
+
+def week_message(entry):
+    d = entry["data"]
+    icons = {"light": "🟢", "moderate": "🟡", "heavy": "🔴"}
+    lines = [d.get("overview", "")]
+    for day in d.get("days") or []:
+        try:
+            name = date.fromisoformat(day["date"]).strftime("%a")
+        except ValueError:
+            continue
+        lines.append(f"{icons.get(day.get('load'), '•')} {name}: {day.get('summary', '')}")
+    if d.get("start_early"):
+        lines.append("Start early: " + "; ".join(f"{x['title']} ({x['next_step']})" for x in d["start_early"][:3]))
+    return f"📅 Your week: {d.get('headline', '')}"[:250], "\n".join(l for l in lines if l)
+
+
+def week_tick(now=None, send=None):
+    """Sunday at the chosen time: write next week's plan and send it to the phone."""
+    s = get_settings()
+    now = now or datetime.now()
+    if now.weekday() != 6 or not s.get("week_plan_on") or not ai_ready():
+        return None
+    if now.strftime("%H:%M") < (s.get("week_plan_time") or "18:00"):
+        return None
+    if send is None and not REAL_DATA:
+        return None
+    start, _ = week_range(now.date())
+    key = f"week:{week_key(start)}"
+    with LOCK:
+        log = load("notify_log", {})
+    if key in log:
+        return None
+    with LOCK:
+        log = load("notify_log", {})
+        log[key] = now.isoformat(timespec="minutes")  # mark first, so a failure doesn't retry every 30 seconds
+        save("notify_log", log)
+    entry = make_week(today=now.date())
+    if s.get("notify_enabled") and s.get("notify_topic"):
+        title, body = week_message(entry)
+        (send or (lambda t, m, p: ntfy_send(t, m, p, click=open_url(), settings=s)))(title, body, 3)
+    return entry
+
+
 def test_key():
     data, usage = ask_claude("Reply with the requested JSON.", [{"type": "text", "text": "Say ok."}],
                              {"type": "object", "properties": {"ok": {"type": "string"}},
@@ -1580,6 +1865,16 @@ def merge_multiday(events):
 
 
 def canvas_sync():
+    try:
+        out = _canvas_sync()
+        record_job("canvas", True)
+        return out
+    except Exception as e:
+        record_job("canvas", False, str(e))
+        raise
+
+
+def _canvas_sync():
     settings = get_settings()
     url = settings.get("canvas_feed_url")
     if not url:
@@ -1609,6 +1904,7 @@ def canvas_sync():
 
         with LOCK:
             items = load("items", [])
+            before_ids = {it["id"]: it for it in items}
             keep = []
             for it in items:
                 ext = str(it.get("ext_id", ""))
@@ -1645,6 +1941,9 @@ def canvas_sync():
                     items[i] = clean_item(patch, cur)
                     updated += 1
             save("items", items)
+            after_ids = {it["id"]: it for it in items}
+            record_history("canvas", [(before_ids.get(k), after_ids.get(k)) for k in set(before_ids) | set(after_ids)
+                                      if before_ids.get(k) is not after_ids.get(k)], label="Canvas sync")
             s = get_settings()
             s["canvas_last_sync"] = datetime.now().isoformat(timespec="minutes")
             s["canvas_courses"] = courses
@@ -1778,6 +2077,7 @@ def calendar_sync(cal_id):
         added = updated = removed = dupes = 0
         with LOCK:
             items = load("items", [])
+            before_ids = {it["id"]: it for it in items}
             feed_ids = {e["ext_id"] for e in events}
             keep = []
             for it in items:
@@ -1815,6 +2115,9 @@ def calendar_sync(cal_id):
                     items[i] = clean_item(patch, cur)
                     updated += 1
             save("items", items)
+            after_ids = {it["id"]: it for it in items}
+            record_history("calendar", [(before_ids.get(k), after_ids.get(k)) for k in set(before_ids) | set(after_ids)
+                                        if before_ids.get(k) is not after_ids.get(k)], label=f"{cal.get('name')} sync")
             s = get_settings()
             for c in s.get("calendars") or []:
                 if c.get("id") == cal_id:
@@ -1850,6 +2153,175 @@ def calendars_due():
                         x["last_error"] = str(e)[:300]
                         x["last_sync"] = datetime.now().isoformat(timespec="minutes")  # try again in an hour
                 save("settings", s)
+
+
+# --------------------------------------------------------------------------- health check
+# A quick "is everything working?" view, plus one phone alert when something stays broken.
+
+HEALTH_LOCK = threading.Lock()
+
+
+def record_job(name, ok, error=""):
+    try:
+        with HEALTH_LOCK:
+            h = load("health", {})
+            j = h.setdefault(name, {})
+            now = datetime.now().isoformat(timespec="minutes")
+            if ok:
+                j["ok_at"] = now
+            else:
+                j["err_at"], j["err"] = now, str(error)[:300]
+            save("health", h)
+    except Exception:
+        pass
+
+
+def _age_h(iso):
+    try:
+        return (datetime.now() - datetime.fromisoformat(iso)).total_seconds() / 3600
+    except (TypeError, ValueError):
+        return None
+
+
+def _ago(iso):
+    h = _age_h(iso)
+    if h is None:
+        return "never"
+    if h < 1:
+        return f"{max(1, round(h * 60))} min ago"
+    if h < 48:
+        return f"{round(h)} h ago"
+    return f"{round(h / 24)} days ago"
+
+
+def _job_failing(h, name):
+    j = h.get(name) or {}
+    return bool(j.get("err_at")) and (j.get("err_at") or "") > (j.get("ok_at") or "")
+
+
+def health_status():
+    s = get_settings()
+    h = load("health", {})
+    checks = []
+
+    def add(key, label, status, detail, fix="", alert=False):
+        checks.append({"key": key, "label": label, "status": status, "detail": detail, "fix": fix, "alert": alert})
+
+    # Daybook itself
+    if os.name == "nt":
+        if STARTUP_LINK.exists():
+            add("autostart", "Starts with Windows", "ok", "Daybook starts by itself when you sign in.")
+        else:
+            add("autostart", "Starts with Windows", "warn", "Auto-start is off, so Daybook stops when its window closes.",
+                "Settings → This computer → tick Start automatically.")
+    # backups
+    info = backup_info()
+    age = _age_h(info.get("last"))
+    if age is None or age > 50:
+        add("backup", "Daily backup", "warn", f"Last backup: {_ago(info.get('last'))}.", "Settings → This computer → Back up now.", alert=True)
+    else:
+        add("backup", "Daily backup", "ok", f"Last backup {_ago(info.get('last'))} ({info.get('count')} days kept)"
+            + (", plus OneDrive" if info.get("cloud_enabled") else "") + ".")
+    # AI
+    if ai_ready():
+        if _job_failing(h, "ai"):
+            err = h["ai"]["err"]
+            serious = any(w in err.lower() for w in ("rejected", "credits", "permission", "wasn't found"))
+            add("ai", "AI (Claude)", "error" if serious else "warn", f"Last AI request failed: {err}",
+                "Check your key and credits at console.anthropic.com." if serious else "Usually temporary.", alert=serious)
+        else:
+            add("ai", "AI (Claude)", "ok", "Working" + (f" (last used {_ago((h.get('ai') or {}).get('ok_at'))})" if (h.get("ai") or {}).get("ok_at") else "") + ".")
+    else:
+        add("ai", "AI (Claude)", "off", "No API key, so AI features are off.", "Settings → AI.")
+    # Canvas
+    if s.get("canvas_feed_url"):
+        age = _age_h(s.get("canvas_last_sync"))
+        if _job_failing(h, "canvas"):
+            add("canvas", "Canvas", "error", f"Sync failing: {h['canvas']['err']}", "Settings → Canvas → Sync now. If it keeps failing, copy the feed link again.", alert=True)
+        elif age is None or age > 12:
+            add("canvas", "Canvas", "warn", f"Last synced {_ago(s.get('canvas_last_sync'))}.", "Settings → Canvas → Sync now.", alert=age is None or age > 24)
+        else:
+            add("canvas", "Canvas", "ok", f"Synced {_ago(s.get('canvas_last_sync'))}.")
+    # other calendars
+    for c in s.get("calendars") or []:
+        if c.get("last_error"):
+            add(f"cal-{c['id']}", f"{c.get('name')} calendar", "error", f"Sync failing: {c['last_error']}",
+                "Settings → Other calendars → Sync now, or publish the calendar again and reconnect.", alert=True)
+        else:
+            add(f"cal-{c['id']}", f"{c.get('name')} calendar", "ok", f"Synced {_ago(c.get('last_sync'))}. {c.get('last_result') or ''}".strip())
+    # notifications
+    if s.get("notify_enabled"):
+        if _job_failing(h, "ntfy"):
+            add("ntfy", "Phone notifications", "error", f"Sending failed: {h['ntfy']['err']}", "Settings → Phone notifications → Send a test.")
+        else:
+            j = h.get("ntfy") or {}
+            add("ntfy", "Phone notifications", "ok", f"Last sent {_ago(j.get('ok_at'))}." if j.get("ok_at") else "On (nothing sent yet).")
+    else:
+        add("ntfy", "Phone notifications", "off", "Off.", "Settings → Phone notifications.")
+    # iPhone calendar
+    if s.get("cal_feed_token"):
+        st = load("calfeed_state", {})
+        age = _age_h(st.get("fetched"))
+        if age is None:
+            add("feed", "iPhone calendar", "warn", "Your iPhone hasn't subscribed yet.", "Settings → iPhone calendar alerts.")
+        elif age > 48:
+            add("feed", "iPhone calendar", "warn", f"Your iPhone last updated {_ago(st.get('fetched'))}, so its alerts may be out of date.",
+                "Make sure Tailscale is on on your iPhone and the Daybook calendar is still subscribed.", alert=age > 72)
+        else:
+            add("feed", "iPhone calendar", "ok", f"Your iPhone updated {_ago(st.get('fetched'))} ({len(st.get('alarms') or {})} alerts).")
+    # phone access / secure address
+    if s.get("phone_access"):
+        ts = tailscale_info()
+        if ts.get("installed") and not ts.get("dns"):
+            add("tailscale", "Tailscale", "error", "Tailscale isn't connected on this computer, so your phone can't reach Daybook away from home.",
+                "Open the Tailscale app on this computer and connect.", alert=True)
+        elif ts.get("url"):
+            add("tailscale", "Phone access", "ok", f"Secure address on: {ts['url']}")
+        elif ts.get("installed"):
+            add("tailscale", "Phone access", "warn", "On, but the secure (https) address is off, so the phone can't open Daybook offline.",
+                "Settings → Phone access → Turn on secure address.")
+        else:
+            add("tailscale", "Phone access", "ok", "On (home Wi-Fi only; install Tailscale for anywhere).")
+    # waiting shares
+    inbox = load("inbox", [])
+    if inbox:
+        oldest = min(e["at"] for e in inbox)
+        add("inbox", "Shared from iPhone", "warn" if (_age_h(oldest) or 0) > 48 else "ok",
+            f"{len(inbox)} waiting for review in + Add.", "Open + Add and review them.")
+    order = {"error": 0, "warn": 1, "ok": 2, "off": 3}
+    checks.sort(key=lambda c: order[c["status"]])
+    worst = checks[0]["status"] if checks else "ok"
+    return {"overall": worst if worst in ("error", "warn") else "ok", "checks": checks,
+            "problems": sum(c["status"] in ("error", "warn") for c in checks), "checked_at": datetime.now().isoformat(timespec="minutes")}
+
+
+HEALTH_STATE = {"last": 0.0}
+
+
+def health_tick(now=None, send=None):
+    """Every 15 minutes: if something important stays broken, tell the phone once a day."""
+    if time.time() - HEALTH_STATE["last"] < 15 * 60 and now is None:
+        return []
+    HEALTH_STATE["last"] = time.time()
+    s = get_settings()
+    if not s.get("notify_enabled") or not s.get("notify_topic") or (send is None and not REAL_DATA):
+        return []
+    now = now or datetime.now()
+    bad = [c for c in health_status()["checks"] if c["alert"] and c["status"] in ("error", "warn")]
+    with LOCK:
+        log = load("notify_log", {})
+    fresh = [c for c in bad if (_age_h(log.get(f"health:{c['key']}")) or 999) >= 24]
+    if not fresh:
+        return []
+    send = send or (lambda t, m, p: ntfy_send(t, m, p, click=open_url(), settings=s))
+    body = "\n".join(f"• {c['label']}: {c['detail']}" + (f" → {c['fix']}" if c["fix"] else "") for c in fresh)
+    send("⚠️ Daybook needs attention", body[:3500], 4)
+    with LOCK:
+        log = load("notify_log", {})
+        for c in fresh:
+            log[f"health:{c['key']}"] = now.isoformat(timespec="minutes")
+        save("notify_log", log)
+    return fresh
 
 
 # --------------------------------------------------------------------------- this computer: auto-start, backups
@@ -1968,6 +2440,7 @@ def scheduler_loop():
         try:
             if not (backups_dir() / date.today().isoformat()).exists():
                 backup_now()
+                empty_old_trash()
         except Exception as e:
             sys.stderr.write(f"[backup] failed: {e}\n")
         if time.time() - last_canvas_check > 15 * 60:
@@ -2015,9 +2488,12 @@ def ntfy_send(title, message, priority=3, click=None, settings=None):
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             r.read()
+        record_job("ntfy", True)
     except urllib.error.HTTPError as e:
+        record_job("ntfy", False, f"refused ({e.code})")
         raise ValueError(f"The notification service refused the message ({e.code}).")
     except (urllib.error.URLError, TimeoutError, OSError):
+        record_job("ntfy", False, "couldn't reach ntfy")
         raise ValueError("Couldn't reach the notification service. Check the internet connection.")
 
 
@@ -2166,7 +2642,8 @@ def notify_tick(now=None, send=None):
         log = load("notify_log", {})
         items = load("items", [])
     cutoff = (now - timedelta(days=3)).isoformat()
-    log = {k: v for k, v in log.items() if v >= cutoff}
+    week_cut = (now - timedelta(days=10)).isoformat()
+    log = {k: v for k, v in log.items() if v >= cutoff or (k.startswith(("week:", "health:")) and v >= week_cut)}
     due = []
     if s.get("notify_morning") and s["notify_morning"] <= hhmm < "12:00" and f"morning:{day}" not in log:
         due.append((f"morning:{day}", morning_message(items, day)))
@@ -2564,7 +3041,7 @@ li{margin-bottom:.6rem}.warn{background:#fff4d6;border-radius:.6rem;padding:.6re
 </body></html>"""
 
 
-EXTRA_JOBS = [notify_tick]
+EXTRA_JOBS = [notify_tick, health_tick, week_tick]
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -2600,6 +3077,16 @@ class Handler(SimpleHTTPRequestHandler):
     @property
     def is_local(self):
         return is_loopback(self.client_address[0]) and not self.proxied
+
+    @property
+    def change_source(self):
+        v = (self.headers.get("X-Daybook-Source") or "you").lower()
+        return v if v in ("you", "ask", "plan", "add", "share") else "you"
+
+    @property
+    def change_group(self):
+        v = self.headers.get("X-Daybook-Group") or ""
+        return v if re.fullmatch(r"[\w-]{4,40}", v) else None
 
     @property
     def client_ip(self):
@@ -2772,6 +3259,16 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json(load("inbox", []))
             if path == "/api/ai-usage":
                 return self._json(usage_status())
+            if path == "/api/health":
+                return self._json(health_status())
+            if path == "/api/history":
+                return self._json(history_groups())
+            if path == "/api/week":
+                start, end = week_range()
+                with LOCK:
+                    entry = load("weekly", {}).get(week_key(start))
+                return self._json({**(entry or {}), "key": week_key(start), "range": [start.isoformat(), end.isoformat()],
+                                   "exists": bool(entry)})
             if path == "/api/backup":
                 with LOCK:
                     return self._json({"app": "daybook", "version": 1,
@@ -2859,6 +3356,7 @@ class Handler(SimpleHTTPRequestHandler):
                 added = [clean_item(x) for x in new]
                 items += added
                 save("items", items)
+                record_history(self.change_source, [(None, x) for x in added], self.change_group)
             return {"added": added}
         if path == "/api/items/delete-all" and method == "POST":
             with LOCK:
@@ -2867,6 +3365,9 @@ class Handler(SimpleHTTPRequestHandler):
                     save(f"items-backup-{datetime.now():%Y%m%d-%H%M%S}", items)
                 save("items", [])
                 save("digests", {})
+                record_history(self.change_source, [(x, None) for x in items], label="Delete all items")
+            for x in items:
+                trash_item_files(x["id"])
             return {"ok": True}
         m = re.fullmatch(r"/api/items/([\w-]+)/files/([0-9a-f]{12})", path)
         if m and method == "DELETE":
@@ -2892,12 +3393,15 @@ class Handler(SimpleHTTPRequestHandler):
                 if idx is None:
                     raise ValueError("That item no longer exists.")
                 if method == "PUT":
+                    before = items[idx]
                     items[idx] = clean_item(body, items[idx])
                     save("items", items)
+                    record_history(self.change_source, [(before, items[idx])], self.change_group)
                     return {"item": items[idx]}
                 removed = items.pop(idx)
                 save("items", items)
-            shutil.rmtree(item_files_dir(iid), ignore_errors=True)
+                record_history(self.change_source, [(removed, None)], self.change_group)
+            trash_item_files(iid)  # kept 30 days so the delete can be undone
             return {"deleted": removed["id"]}
         if path == "/api/restore" and method == "POST":
             incoming = body.get("items")
@@ -2908,10 +3412,14 @@ class Handler(SimpleHTTPRequestHandler):
                 if items:
                     save(f"items-backup-{datetime.now():%Y%m%d-%H%M%S}", items)
                 existing = {x["id"]: x for x in items}
+                pairs = []
                 for x in incoming:
-                    it = clean_item(x, existing.get(x.get("id")))
+                    before = existing.get(x.get("id"))
+                    it = clean_item(x, before)
                     existing[it["id"]] = it
+                    pairs.append((before, it))
                 save("items", list(existing.values()))
+                record_history(self.change_source, pairs, label="Restore from backup")
             return {"ok": True, "count": len(incoming)}
 
         # ---- settings
@@ -2920,13 +3428,17 @@ class Handler(SimpleHTTPRequestHandler):
                 self._local_only()
             with LOCK:
                 s = get_settings()
-                for k in ("model", "model_extract", "model_digest", "model_plan", "model_ask"):
+                for k in ("model", "model_extract", "model_digest", "model_plan", "model_ask", "model_week"):
                     if k in body and body[k] not in PRICING and not (k != "model" and body[k] == ""):
                         raise ValueError("Unknown model.")
                 for k in ("name", "location", "units", "model", "model_extract", "model_digest", "model_plan",
-                          "model_ask", "auto_briefing", "week_starts_monday"):
+                          "model_ask", "model_week", "week_plan_on", "auto_briefing", "week_starts_monday"):
                     if k in body:
                         s[k] = body[k]
+                if "week_plan_time" in body:
+                    if not re.fullmatch(HHMM, str(body["week_plan_time"])):
+                        raise ValueError("Pick a valid time.")
+                    s["week_plan_time"] = body["week_plan_time"]
                 if "api_key" in body:
                     s["api_key"] = (body["api_key"] or "").strip()
                 save("settings", s)
@@ -3184,6 +3696,11 @@ class Handler(SimpleHTTPRequestHandler):
             return make_plan(body)
         if path == "/api/ask" and method == "POST":
             return ask_daybook(body)
+        if path == "/api/week" and method == "POST":
+            return make_week(force=bool(body.get("force")))
+        m = re.fullmatch(r"/api/history/([\w-]{4,40})/undo", path)
+        if m and method == "POST":
+            return undo_group(m.group(1))
         if path == "/api/digest" and method == "POST":
             return make_digest(body)
         return None

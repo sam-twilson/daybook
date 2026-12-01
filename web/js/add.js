@@ -1,6 +1,6 @@
 // "Add" tab: describe things, paste screenshots, drop emails/files -> review -> save.
 import {
-  state, api, esc, toast, addItems, TYPES, fmtDateShort, fmtTime, DAY_SHORT, pad, money, blankItem,
+  state, api, esc, toast, addItems, asChange, TYPES, fmtDateShort, fmtTime, DAY_SHORT, pad, money, blankItem,
 } from './core.js';
 import { parseText } from './parser.js';
 import { openEditor } from './editor.js';
@@ -384,7 +384,7 @@ async function onClick(e) {
     });
     if (!chosen.length) return;
     try {
-      await addItems(chosen);
+      await asChange(inboxId ? 'share' : 'add', () => addItems(chosen));
       toast(`Added ${chosen.length} item${chosen.length === 1 ? '' : 's'} ✓`, 'success');
       drafts = []; result = null;
       if (inboxId) await closeInboxEntry(inboxId);

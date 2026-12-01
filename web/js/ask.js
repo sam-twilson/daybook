@@ -1,7 +1,7 @@
 // "Ask Daybook": questions about your schedule, and changes you confirm before they happen.
 import {
   state, api, esc, toast, openModal, addItems, updateItem, deleteItem, getItem, blankItem, pad, todayYmd,
-  fmtDateShort, fmtTime, money,
+  fmtDateShort, fmtTime, money, asChange, undoChange,
 } from './core.js';
 
 const EXAMPLES = [
@@ -85,6 +85,17 @@ export function openAsk() {
     const a = e.target.closest('[data-a]')?.dataset.a;
     if (a === 'close') close();
     if (a === 'new') { log = []; draw(); }
+    if (a === 'undo') {
+      const m = log[+e.target.closest('[data-m]').dataset.m];
+      try {
+        await undoChange(m.group);
+        m.applied += ' · undone';
+        m.undone = true;
+        toast('Undone ✓', 'success');
+      } catch (err) { toast(err.message, 'error'); }
+      draw();
+      return;
+    }
     if (a === 'apply' || a === 'skip') {
       const m = log[+e.target.closest('[data-m]').dataset.m];
       if (a === 'skip') { m.applied = 'skipped'; draw(); return; }
@@ -92,9 +103,12 @@ export function openAsk() {
       e.target.disabled = true;
       let ok = 0;
       const failed = [];
-      for (const act of chosen) {
-        try { await apply(act); ok++; } catch (err) { failed.push(`${act.label}: ${err.message}`); }
-      }
+      await asChange('ask', async (group) => {
+        m.group = group;
+        for (const act of chosen) {
+          try { await apply(act); ok++; } catch (err) { failed.push(`${act.label}: ${err.message}`); }
+        }
+      });
       m.applied = `✓ Made ${ok} change${ok === 1 ? '' : 's'}` + (failed.length ? ` · ${failed.length} failed` : '');
       if (failed.length) toast(failed.join('\n'), 'error', 8000); else toast(m.applied, 'success');
       draw();
@@ -116,7 +130,7 @@ function msgHtml(m, mi) {
       <div class="ask-actions" data-m="${mi}">
         <b class="small">Proposed changes</b>
         ${acts.map((x, i) => `<label class="check"><input type="checkbox" data-act="${mi}:${i}" ${x._on ? 'checked' : ''} ${m.applied ? 'disabled' : ''}> ${esc(x.label || describe(x))}</label>`).join('')}
-        ${m.applied ? `<p class="small">${esc(m.applied)}</p>` : `
+        ${m.applied ? `<p class="small">${esc(m.applied)} ${m.group && !m.undone && !m.applied.startsWith('skipped') ? '<button class="linkish" data-a="undo">Undo</button>' : ''}</p>` : `
         <div class="btn-row">
           <button class="btn btn-primary btn-sm" data-a="apply" ${acts.some((x) => x._on) ? '' : 'disabled'}>Make ${acts.filter((x) => x._on).length} change${acts.filter((x) => x._on).length === 1 ? '' : 's'}</button>
           <button class="btn btn-ghost btn-sm" data-a="skip">No thanks</button>

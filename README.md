@@ -145,6 +145,14 @@ Your notes and files are saved on the item, so **Re-plan** later (after you add 
 Sessions show up on **Today → Your plan for today** (with "now" and "in 45 min" labels) and in the **week view** as dashed blocks,
 and they're included in your morning briefing. A plan costs well under 1¢ with Claude Haiku 5.5, and a few cents with Opus 5.5.
 
+### 📅 Sunday week plan
+
+Every Sunday (default 6 PM) Daybook writes a preview of the coming week: a one-line headline, how heavy each day is
+(🟢 light / 🟡 moderate / 🔴 heavy), what to **start early** (with a small first step), and anything to **watch out** for, like two
+deadlines on one day or a big project with no plan yet. It appears on the **Today** tab and, if notifications are on, as a
+notification. Mid-week, tap **✨ Plan my week** on Today for the rest of the week, or **↻** to rewrite it after changes.
+Turn it off or change the time and model in **Settings → AI**. About 1–5¢ a week.
+
 ### 💬 Ask Daybook
 
 Tap **💬 Ask** at the top (computer or phone) and ask about your schedule in plain words: *"What's due this week?"*,
@@ -249,6 +257,19 @@ In **Settings → This computer**:
   Running `start.bat` while Daybook is already running just opens the page.
 - On your phone, tap the Daybook icon on your home screen (section 5), and let the 7:00 summary come to you (section 7).
 
+## 🩺 Health check and 🕘 Recent changes
+
+**Settings → Health** shows at a glance whether everything is working: auto-start, backups, AI, Canvas, your other
+calendars, notifications, the iPhone calendar and phone access, each with what to do if it isn't. An orange dot appears on
+the **Settings** tab when something needs a look. If something important stays broken (Canvas or Outlook failing to sync,
+no backup for 2 days, your iPhone not updating its calendar for 3 days, your API key rejected), Daybook sends **one**
+notification a day about it.
+
+**Settings → Recent changes** lists everything that changed your items in the last 30 days, grouped by who made the change:
+you, Ask, Plan it, + Add, iPhone Share, Canvas or a calendar sync. **↩ Undo** puts a change back exactly as it was. Deleted
+items, including their attached files, can come back for 30 days. Ask also shows an **Undo** link right after it makes changes.
+Canvas and calendar syncs are listed for reference only; change those in Canvas or the calendar itself.
+
 ## 11. Your data
 
 - Everything lives in the `data` folder: `items.json` (your stuff), `settings.json`, `digests.json`, `sessions.json` (signed-in phones),
@@ -263,6 +284,7 @@ In **Settings → This computer**:
 start.bat          double-click to run
 server.py          the app's engine (storage + talks to Claude)
 web/               the app's screens (HTML, CSS, JavaScript, icons)
+tests/             automatic checks (see Version history)
 requirements.txt   Python libraries it needs
 .venv/             private Python setup (created automatically)
 data/              YOUR data (created on first run; never included in version history)
@@ -279,6 +301,14 @@ The app's code is tracked with **git**, so every change is a saved checkpoint th
 - Go back to an earlier version of everything: `git log --oneline`, then `git checkout <id> -- .` (and restart Daybook).
 
 Each time Claude changes the app, it saves a new checkpoint with a description of what changed.
+
+**Automatic checks:** the `tests` folder holds checks for the important parts (reminders, the iPhone calendar, Outlook
+syncing, undo, the health check, the week plan, Ask, Share). They use a temporary folder, a stand-in for Claude, and never
+touch your data or your phone. Run them after any change:
+
+```
+.venv\Scripts\python -m unittest discover -s tests -v
+```
 
 ## Troubleshooting
 

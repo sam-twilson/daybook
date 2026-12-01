@@ -51,6 +51,15 @@ function drawOffline() {
   };
 }
 
+// A dot on Settings when the health check finds something to look at.
+async function refreshHealthDot() {
+  try {
+    const h = await api('/api/health');
+    const tab = document.querySelector('.tabs a[data-tab="settings"]');
+    if (tab) tab.classList.toggle('has-alert', h.problems > 0);
+  } catch { /* offline */ }
+}
+
 // Badge on "+ Add" when things shared from the iPhone are waiting.
 export async function refreshInbox() {
   try { state.inbox = await api('/api/inbox'); } catch { return; }
@@ -77,6 +86,7 @@ async function start() {
   }
   drawAIStatus();
   drawOffline();
+  refreshHealthDot();
   refreshInbox().then(() => {
     if (state.inbox.length) toast(`📥 ${state.inbox.length} thing${state.inbox.length === 1 ? '' : 's'} shared from your iPhone to review in + Add`, 'info', 5000);
   });
@@ -113,6 +123,7 @@ async function start() {
     if (current === 'today') renderToday();
     syncCanvasIfStale();
     refreshInbox();
+    refreshHealthDot();
   });
 }
 

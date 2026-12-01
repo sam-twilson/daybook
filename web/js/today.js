@@ -16,6 +16,10 @@ let digestError = '';
 let weather = null;
 let weatherError = '';
 let root = null;
+let week = null;          // { exists, data, range, generated_at }
+let weekLoading = false;
+let weekError = '';
+let weekFetchedFor = '';
 
 export function initToday(el) {
   root = el;
@@ -27,6 +31,7 @@ export async function renderToday() {
   if (!viewDay) viewDay = todayYmd();
   weather = weather || cachedWeather();
   draw();
+  loadWeek();
   // refresh weather in the background
   if (state.settings.location) {
     getWeather().then((w) => { weather = w; weatherError = ''; draw(); loadDigest(); })
@@ -133,6 +138,7 @@ function draw() {
     <div class="today-grid">
       <div class="col-main">
         ${briefingCard(d)}
+        ${isToday ? weekCard() : ''}
         <div class="card">
           <div class="card-head"><h2>Schedule</h2>
             <button class="btn btn-ghost btn-sm" data-a="new">+ Add</button></div>
@@ -170,6 +176,58 @@ function draw() {
       </div>
     </div>`;
 }
+
+async function loadWeek(force = false) {
+  const today = todayYmd();
+  if (!force && weekFetchedFor === today) return;
+  weekFetchedFor = today;
+  try {
+    week = force ? null : await api('/api/week');
+    if (force) {
+      weekLoading = true; weekError = ''; draw();
+      const r = await api('/api/week', { method: 'POST', body: { force: true } });
+      week = { ...r, exists: true, range: [r.start, r.end] };
+      if (r.usage) toast(`Week planned (${money(r.usage.est_cost_usd)})`, 'success', 2500);
+    }
+  } catch (e) { weekError = e.message; }
+  weekLoading = false;
+  draw();
+}
+
+const LOAD_LABEL = { light: 'Light', moderate: 'Moderate', heavy: 'Heavy' };
+
+function weekCard() {
+  const s = state.settings;
+  if (!s.ai_ready || !s.week_plan_on) return '';
+  const sunday = new Date().getDay() === 0;
+  if (weekLoading) return '<div class="card"><div class="loading"><span class="spinner"></span> Planning your week…</div></div>';
+  if (!week || !week.exists || !week.data) {
+    return `<div class="card week-card week-empty">
+      <div class="card-head"><h2>📅 ${sunday ? 'Next week' : 'This week'}</h2>
+        <button class="btn btn-sm" data-a="week-go">✨ Plan my week</button></div>
+      <p class="muted small">${sunday ? "Preview next week: busy days, and what to start early." : `A quick look at the rest of the week. It's written automatically on Sundays at ${esc(fmtTime(s.week_plan_time || '18:00'))}.`}</p>
+      ${weekError ? `<p class="error-text small">${esc(weekError)}</p>` : ''}
+    </div>`;
+  }
+  const g = week.data;
+  return `<div class="card week-card">
+    <div class="card-head"><h2>📅 ${sunday ? 'Next week' : 'This week'}</h2>
+      <button class="btn btn-ghost btn-sm" data-a="week-go" title="Write it again with your latest changes">↻</button></div>
+    <p class="week-headline"><b>${esc(g.headline)}</b></p>
+    <p class="small">${esc(g.overview)}</p>
+    <div class="week-days">${(g.days || []).map((d) => `
+      <div class="wd wd-${esc(d.load)}" title="${esc(d.summary)}">
+        <div class="wd-name">${esc(DAY_SHORT_LOCAL(d.date))}</div><div class="wd-load">${esc(LOAD_LABEL[d.load] || d.load)}</div>
+        <div class="wd-sum">${esc(d.summary)}</div></div>`).join('')}</div>
+    ${g.start_early?.length ? `<div class="week-sec"><b class="small">Start early</b><ul class="mini-list">${g.start_early.map((x) => `
+      <li class="clickable" data-open="${esc(x.item_id)}"><span class="mini-title"><b>${esc(x.title)}</b> — ${esc(x.next_step)}
+        <span class="muted small">(${esc(x.why)})</span></span></li>`).join('')}</ul></div>` : ''}
+    ${g.watch_out?.length ? `<div class="week-sec"><b class="small">Watch out</b><ul class="week-watch">${g.watch_out.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    ${weekError ? `<p class="error-text small">${esc(weekError)}</p>` : ''}
+  </div>`;
+}
+
+const DAY_SHORT_LOCAL = (ymd) => new Date(`${ymd}T12:00`).toLocaleDateString(undefined, { weekday: 'short' });
 
 function briefingCard(d) {
   const s = state.settings;
@@ -373,6 +431,7 @@ async function onClick(e) {
   const a = e.target.closest('[data-a]')?.dataset.a;
   if (a === 'new') openEditor(null, { defaults: { date: viewDay } });
   if (a === 'gen' || a === 'regen') loadDigest('force');
+  if (a === 'week-go') loadWeek(true);
   if (a === 'locate') {
     try {
       const loc = await currentPosition();

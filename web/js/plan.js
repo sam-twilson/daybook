@@ -1,7 +1,7 @@
 // "✨ Plan it": AI reads the assignment + your notes + your files + your calendar,
 // explains what's being asked, and fits work sessions into your free time.
 import {
-  state, api, esc, toast, openModal, getItem, updateItem, emit, fmtDateFull, fmtTime, diffDays, todayYmd, pad,
+  state, api, esc, toast, openModal, getItem, updateItem, emit, asChange, fmtDateFull, fmtTime, diffDays, todayYmd, pad,
   money, TYPES, linkify, DAY_SHORT, parseYmd,
 } from './core.js';
 import { readAsBase64, maybeShrinkImage } from './add.js';
@@ -221,7 +221,7 @@ export function openPlanner(itemOrId) {
     const seen = new Set((fresh.resources || []).map((r) => r.toLowerCase()));
     const resources = [...(fresh.resources || []), ...pl.resources.filter((r) => !seen.has(r.toLowerCase()))];
     try {
-      await updateItem({
+      await asChange('plan', () => updateItem({
         ...fresh,
         subtasks: [...kept, ...chosen],
         resources,
@@ -229,7 +229,7 @@ export function openPlanner(itemOrId) {
           understanding: pl.understanding, requirements: pl.requirements, tips: pl.tips, questions: pl.questions,
           estimated_hours: pl.estimated_hours, generated_at: new Date().toISOString().slice(0, 16),
         },
-      });
+      }));
       toast(`Plan saved: ${chosen.length} session${chosen.length === 1 ? '' : 's'} on your calendar ✓`, 'success');
       close();
     } catch (err) { toast(err.message, 'error'); }
