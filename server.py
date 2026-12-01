@@ -3771,8 +3771,9 @@ def main():
             if httpd is None:
                 if first:
                     url = f"http://localhost:{PORT}/"
-                    print(f"Daybook already seems to be running. Opening {url}")
-                    webbrowser.open(url)
+                    print(f"Daybook already seems to be running at {url}")
+                    if "--no-browser" not in sys.argv:
+                        webbrowser.open(url)
                     return
                 print("Couldn't switch network mode - staying on this computer only.")
                 host = HOST
