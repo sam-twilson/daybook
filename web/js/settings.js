@@ -69,6 +69,12 @@ export function renderSettings() {
           : `<p>${s.notify_enabled ? 'On ✓ — morning summary and reminders arrive in the ntfy app.' : 'Off.'}</p><p class="muted small">Set these up on your computer.</p>`}</div>
       </div>
 
+      <div class="card" id="calfeed-card">
+        <h2>📅 iPhone calendar alerts</h2>
+        <div class="calfeed-body">${s.is_local ? '<div class="loading"><span class="spinner"></span> Loading…</div>'
+          : `<p>${s.cal_feed_on ? 'On ✓ — your iPhone Calendar has your Daybook and its alerts.' : 'Off.'}</p><p class="muted small">Set this up on your computer.</p>`}</div>
+      </div>
+
       ${canvasCard(s)}
 
       ${s.is_local ? `<div class="card" id="system-card">
@@ -116,7 +122,98 @@ export function renderSettings() {
         <input type="file" hidden data-file="restore" accept=".json,application/json">
       </div>
     </div>`;
-  if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); }
+  if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); loadFeed(); }
+}
+
+// ------------------------------------------------------------------ iPhone calendar subscription (alerts with the computer off)
+
+let feed = null;
+
+async function loadFeed() {
+  try {
+    feed = await api('/api/calfeed');
+    drawFeed();
+  } catch (err) {
+    const body = root.querySelector('.calfeed-body');
+    if (body) body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
+  }
+}
+
+function agoText(iso) {
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 2) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`;
+  return `${Math.round(mins / 1440)} days ago`;
+}
+
+function drawFeed() {
+  const body = root.querySelector('.calfeed-body');
+  if (!body || !feed) return;
+  const f = feed;
+  root.querySelector('#calfeed-card h2').innerHTML = `📅 iPhone calendar alerts ${f.enabled ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}`;
+  const eve = fmtEvening(f.evening);
+  const about = `
+    <details class="more-help"><summary>How this works and what to expect</summary>
+      <ul>
+        <li>Your iPhone's Calendar app subscribes to a private Daybook link and keeps its own copy, with alerts built in. <b>The alerts go off even when this computer is off</b>, and even with no internet.</li>
+        <li>Changes reach the phone when it checks the link again, usually within about an hour, but only while this computer is on and the phone can reach it (Tailscale). If you change something while the computer is off, the phone keeps the old version until then.</li>
+        <li>Your classes, events, deadlines and planned work sessions appear as a "Daybook" calendar (2 weeks back to 4 months ahead). Finished items drop off. It's read-only on the phone: make changes in Daybook.</li>
+        <li>The link is secret but has no passcode (the Calendar app can't type one). It only works through your Tailscale or home Wi-Fi, and you can switch to a new link any time.</li>
+      </ul>
+    </details>`;
+  if (!f.enabled) {
+    body.innerHTML = `
+      <p>Put Daybook in your iPhone's Calendar app, with alerts before exams, appointments and deadlines and when work sessions start. These alerts <b>work even when this computer is off</b>.</p>
+      ${about}
+      ${f.phone_access ? '' : '<p class="hint">Turn on <b>Phone access</b> above first. Your iPhone fetches the calendar the same way it opens Daybook.</p>'}
+      <button class="btn btn-primary" data-a="feed-on" ${f.phone_access ? '' : 'disabled'}>Set up iPhone calendar</button>`;
+    return;
+  }
+  const links = f.links.length ? f.links.map((l, i) => `
+      <div class="addr ${i ? 'addr-alt' : ''}">
+        ${l.qr && !i ? `<div class="qr">${l.qr}</div>` : ''}
+        <div><div class="small muted">${esc(l.label)}${!i && l.ip.startsWith('100.') ? ' — <b>use this one</b>' : ''}</div>
+          <div class="addr-url">${esc(l.page)}</div></div>
+      </div>`).join('')
+    : `<p class="error-text">${f.reachable ? "Couldn't find this computer's network address." : 'Phone access is off, so your iPhone can\'t reach the calendar. Turn Phone access on above.'}</p>`;
+  const status = f.last_fetch
+    ? `<p class="small">✓ Your phone last updated ${agoText(f.last_fetch)} and has ${f.alarms} upcoming alert${f.alarms === 1 ? '' : 's'}.</p>`
+    : '<p class="small muted">Waiting for your iPhone to subscribe…</p>';
+  body.innerHTML = `
+    <ol class="steps">
+      <li>Make sure Tailscale is on on your iPhone.</li>
+      <li>Point the iPhone camera at the code and open the link in Safari.</li>
+      <li>Tap <b>Subscribe in Calendar</b> and follow the steps there. <b>Turn OFF "Remove Alerts"</b> or the alerts won't go off.</li>
+    </ol>
+    <div class="addrs">${links}</div>
+    ${status}
+    <div class="sys-block notify-prefs">
+      <label class="check"><input type="checkbox" data-f="soon_on" ${f.soon_on ? 'checked' : ''}> Alert 1 hour before tests, appointments and events · 2 hours before timed deadlines</label>
+      <label class="check"><input type="checkbox" data-f="daybefore_on" ${f.daybefore_on ? 'checked' : ''}> Alert the evening before (${eve}) for all-day tests and deadlines</label>
+      <label class="check"><input type="checkbox" data-f="sessions_on" ${f.sessions_on ? 'checked' : ''}> Alert when a planned work session starts</label>
+      ${f.notify_enabled ? `<label class="check"><input type="checkbox" data-f="replaces_ntfy" ${f.replaces_ntfy ? 'checked' : ''}> <b>Avoid doubles:</b> skip ntfy reminders that my iPhone calendar already has
+        <span class="muted small">(only once you've checked an alert shows on your iPhone. The morning and evening summaries still come through ntfy. Anything changed since the phone last updated still gets an ntfy reminder.)</span></label>` : ''}
+    </div>
+    <p class="hint">The evening-before time follows the evening time in Phone notifications.</p>
+    ${about}
+    <div class="btn-row">
+      <button class="btn btn-sm btn-ghost" data-a="feed-newlink">Switch to a new link</button>
+      <button class="btn btn-sm btn-danger-ghost" data-a="feed-off">Turn off</button>
+    </div>`;
+}
+
+function fmtEvening(hhmm) {
+  const [h, m] = (hhmm || '19:00').split(':').map(Number);
+  return `${h % 12 || 12}${m ? ':' + String(m).padStart(2, '0') : ''} ${h >= 12 ? 'PM' : 'AM'}`;
+}
+
+async function setFeed(patch, msg) {
+  try {
+    feed = await api('/api/calfeed', { method: 'POST', body: patch });
+    if (msg) toast(msg, 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  drawFeed();
 }
 
 // ------------------------------------------------------------------ phone notifications (ntfy)
@@ -194,6 +291,7 @@ async function setNotify(patch, msg) {
     await loadAll(); emit('settings');
   } catch (err) { toast(err.message, 'error'); }
   drawNotify();
+  loadFeed();
 }
 
 // ------------------------------------------------------------------ this computer: auto-start, backups, stop
@@ -435,6 +533,7 @@ async function setPhone(enabled) {
     toast(enabled ? 'Phone access is on 📱' : 'Phone access is off', 'success');
   } catch (err) { toast(err.message, 'error'); }
   drawPhone();
+  loadFeed();
 }
 
 async function onSubmit(e) {
@@ -529,6 +628,7 @@ function onChange(e) {
     return;
   }
   if (e.target.dataset.sys) { setSystem({ [e.target.dataset.sys]: e.target.checked }); return; }
+  if (e.target.dataset.f) { setFeed({ [e.target.dataset.f]: e.target.checked }, 'Saved. Your iPhone picks this up next time it updates.'); return; }
   const which = e.target.dataset.file;
   if (!which || !e.target.files.length) return;
   const file = e.target.files[0];
@@ -604,6 +704,17 @@ async function onClick(e) {
       if (await confirmDialog("Stop Daybook? Your phone, Canvas syncing and reminders won't work until it's started again.", 'Stop')) {
         await api('/api/quit', { method: 'POST', body: {} });
         showStopped('Daybook is stopped');
+      }
+    }
+    if (a === 'feed-on') await setFeed({ enabled: true }, 'Calendar link ready. Scan the code with your iPhone.');
+    if (a === 'feed-off') {
+      if (await confirmDialog('Turn off the iPhone calendar? The link stops working. Also delete the "Daybook" calendar on your iPhone (Settings → Apps → Calendar → Calendar Accounts → Subscribed Calendars) so old alerts don\'t go off.', 'Turn off')) {
+        await setFeed({ enabled: false }, 'iPhone calendar link turned off');
+      }
+    }
+    if (a === 'feed-newlink') {
+      if (await confirmDialog('Make a new link? The old one stops working. Delete the old "Daybook" calendar on your iPhone, then subscribe again with the new code.', 'New link')) {
+        await setFeed({ new_link: true }, 'New link ready. Subscribe again on your iPhone.');
       }
     }
     if (a === 'phone-on') await setPhone(true);

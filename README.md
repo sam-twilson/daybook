@@ -133,6 +133,28 @@ What it shares: messages go through ntfy's free public relay (ntfy.sh) to your p
 that name could read them, so keep it to yourself. You can switch to a new channel any time. Turn on **Private mode** to send
 only counts ("2 things today, 1 deadline soon") with no titles. Your computer sends these, so it needs to be on with Daybook running (see section 8).
 
+### iPhone calendar alerts (work even when your computer is off)
+
+In **Settings → iPhone calendar alerts** (needs Phone access on), click **Set up iPhone calendar**, then on your iPhone:
+
+1. Make sure Tailscale is connected, and scan the code with the camera. It opens a page in Safari.
+2. Tap **Subscribe in Calendar** → **Subscribe**. If it says it can't connect using SSL, tap **Continue** (Tailscale already encrypts the connection).
+3. **Turn OFF "Remove Alerts"** on the next screen, then tap **Add**. This matters: with it on, the iPhone throws the alerts away.
+   (Fix it later in Settings → Apps → Calendar → Calendar Accounts → Subscribed Calendars → Daybook.)
+4. Check it: open Calendar, tap an upcoming exam or deadline, and look for **Alert**.
+
+A "Daybook" calendar appears with your classes, events, deadlines and planned work sessions (2 weeks back to 4 months ahead), with alerts
+1 hour before tests, appointments and events, 2 hours before timed deadlines, the evening before all-day tests and deadlines, and when work
+sessions start. The phone keeps its own copy, so **the alerts go off even when your computer is off**. Changes reach the phone the next time it
+checks the link (roughly hourly) while your computer is on. It is read-only on the phone: make changes in Daybook.
+
+Once you've confirmed alerts show up on the iPhone, tick **Avoid doubles** so ntfy stops sending the same reminders. ntfy still sends the
+morning and evening summaries, plus any reminder that changed after your phone last updated. If your phone hasn't checked in for 2 days,
+ntfy takes over the reminders again automatically.
+
+The link is secret (no passcode, because the Calendar app can't type one) and only works over Tailscale or your home Wi-Fi.
+**Switch to a new link** if it ever gets out.
+
 ## 8. Run it automatically, and backups
 
 In **Settings → This computer**:

@@ -104,6 +104,11 @@ DEFAULT_SETTINGS = {
     "notify_sessions_on": True,
     "notify_private": False,
     "canvas_courses": [],
+    "cal_feed_token": "",  # secret part of the iPhone calendar link ("" = off)
+    "cal_soon_on": True,
+    "cal_sessions_on": True,
+    "cal_daybefore_on": True,
+    "cal_replaces_ntfy": False,
 }
 
 LOCK = threading.Lock()
@@ -168,6 +173,7 @@ def public_settings():
     s = get_settings()
     for k in ("passcode_hash", "passcode_salt"):
         s.pop(k, None)
+    s["cal_feed_on"] = bool(s.pop("cal_feed_token", ""))
     feed = s.pop("canvas_feed_url", "") or ""
     s["canvas_connected"] = bool(feed)
     s["canvas_feed_hint"] = urlparse(feed).netloc if feed else ""
@@ -1669,12 +1675,17 @@ def notify_tick(now=None, send=None):
     if s.get("notify_evening_on") and s.get("notify_evening") and hhmm >= s["notify_evening"] and f"evening:{day}" not in log:
         due.append((f"evening:{day}", evening_message(items, day)))
     occ, sessions = agenda(items, day)
+    feed = load("calfeed_state", {}) if s.get("cal_replaces_ntfy") else {}
     if s.get("notify_soon_on"):
         for it in occ:
             if not it.get("start_time"):
                 continue
             left = _mins(it["start_time"]) - now_m
             key = f"soon:{it['id']}:{day}"
+            window = 60 if it.get("type") in SOON_TYPES else 120 if it.get("type") in DEADLINE_TYPES else 0
+            if 0 < left <= window and key not in log and phone_has_alarm(key, it["start_time"], s, feed, now):
+                due.append((key, None))  # the iPhone calendar alerts for this one itself
+                continue
             if it.get("type") in SOON_TYPES and 0 < left <= 60 and key not in log:
                 msg = None if s.get("notify_private") else " · ".join(x for x in (it.get("location"), it.get("category")) if x)
                 title = ("⏰ Starting soon" if s.get("notify_private") else f"⏰ In {left} min: {it['title']}")
@@ -1688,6 +1699,9 @@ def notify_tick(now=None, send=None):
                 continue
             late = now_m - _mins(st["time"])
             key = f"session:{st['id']}:{day}"
+            if 0 <= late < 10 and key not in log and phone_has_alarm(key, st["time"], s, feed, now):
+                due.append((key, None))
+                continue
             if 0 <= late < 10 and key not in log:
                 if s.get("notify_private"):
                     due.append((key, ("📖 Time for a work session", "Open Daybook to see what's planned.", 3)))
@@ -1717,6 +1731,200 @@ def notify_status():
 
 def new_topic():
     return "daybook-" + secrets.token_urlsafe(15).replace("_", "x").replace("-", "y").lower()
+
+
+# --------------------------------------------------------------------------- iPhone calendar feed
+# A private calendar link your phone's Calendar app subscribes to. The phone keeps its own copy,
+# so the alerts built into it go off even when this computer is off.
+
+FEED_PAST_DAYS = 14
+FEED_AHEAD_DAYS = 120
+FEED_TRUST_HOURS = 48  # how long to trust "the phone already has this alert" after its last check-in
+DEADLINE_TYPES = ("assignment", "project")
+DAY_BEFORE_TYPES = ("test", "assignment", "project")
+
+
+def _ics_text(s):
+    return (str(s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+            .replace("\r\n", "\n").replace("\n", "\\n"))
+
+
+def _ics_fold(line):
+    """Lines may be at most 75 bytes; longer ones continue on the next line after a space."""
+    out, cur, n = [], "", 0
+    for ch in line:
+        b = len(ch.encode("utf-8"))
+        if n + b > 73:
+            out.append(cur)
+            cur, n = " ", 1
+        cur += ch
+        n += b
+    out.append(cur)
+    return "\r\n".join(out)
+
+
+def _utc(dt):
+    """A local (this computer's time zone) datetime -> iCalendar UTC time."""
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _at(day, hhmm):
+    return datetime.fromisoformat(f"{day}T{hhmm}")
+
+
+def _alarm(minutes_before, text):
+    trig = f"-PT{minutes_before}M" if minutes_before > 0 else "PT0M"
+    return ["BEGIN:VALARM", "ACTION:DISPLAY", _ics_fold("DESCRIPTION:" + _ics_text(text)),
+            f"TRIGGER:{trig}", "END:VALARM"]
+
+
+def build_feed(items, s=None, now=None):
+    """The calendar file the phone downloads, plus which reminders it contains
+    (so ntfy doesn't send the same one again)."""
+    s = s or get_settings()
+    now = now or datetime.now()
+    first = (now.date() - timedelta(days=FEED_PAST_DAYS)).isoformat()
+    last = (now.date() + timedelta(days=FEED_AHEAD_DAYS)).isoformat()
+    stamp = _utc(now)
+    soon_on, sess_on, eve_on = s.get("cal_soon_on", True), s.get("cal_sessions_on", True), s.get("cal_daybefore_on", True)
+    evening = _clean_time(s.get("notify_evening")) or "19:00"
+    before_midnight = 24 * 60 - _mins(evening)  # "the evening before" for all-day items
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Daybook//Planner//EN", "CALSCALE:GREGORIAN",
+             "METHOD:PUBLISH", "X-WR-CALNAME:Daybook", "X-WR-CALDESC:Your Daybook planner",
+             "REFRESH-INTERVAL;VALUE=DURATION:PT1H", "X-PUBLISHED-TTL:PT1H"]
+    alarms = {}
+
+    def event(uid, summary, start_lines, desc, alarm_list):
+        lines.extend(["BEGIN:VEVENT", f"UID:{uid}", f"DTSTAMP:{stamp}", *start_lines,
+                      _ics_fold("SUMMARY:" + _ics_text(summary))])
+        if desc:
+            lines.append(_ics_fold("DESCRIPTION:" + _ics_text(desc)))
+        for a in alarm_list:
+            lines.extend(a)
+        lines.append("END:VEVENT")
+
+    for it in items:
+        if it.get("done") or not it.get("date"):
+            continue
+        typ = it.get("type") or "other"
+        st, et = _clean_time(it.get("start_time")), _clean_time(it.get("end_time"))
+        timed = bool(st) and not it.get("all_day")
+        repeating = (it.get("repeat") or "none") != "none"
+        if repeating:
+            days, d = [], date.fromisoformat(max(first, it["date"]))
+            while d.isoformat() <= last:
+                if occurs_on(it, d.isoformat()):
+                    days.append(d.isoformat())
+                d += timedelta(days=1)
+        elif it["date"] <= last and (it.get("end_date") or it["date"]) >= first:
+            days = [it["date"]]
+        else:
+            days = []
+        title = ("Due: " if typ in DEADLINE_TYPES else "") + (it.get("title") or "Untitled")
+        desc = "\n".join(x for x in (
+            it.get("category"),
+            ("Bring: " + ", ".join(it["resources"][:8])) if it.get("resources") else "",
+            (it.get("description") or "")[:1500]) if x)
+        for day in days:
+            uid = f"{it['id']}-{day.replace('-', '')}@daybook" if repeating else f"{it['id']}@daybook"
+            span_end = it.get("end_date") if (not repeating and (it.get("end_date") or "") > day) else day
+            al = []
+            if timed:
+                start = _at(day, st)
+                if et and (span_end > day or et > st):
+                    end = _at(span_end, et)
+                elif typ in DEADLINE_TYPES:
+                    end = start
+                else:
+                    end = start + timedelta(hours=1)
+                when = [f"DTSTART:{_utc(start)}", f"DTEND:{_utc(end)}"]
+                if soon_on and typ in SOON_TYPES:
+                    al.append(_alarm(60, f"In 1 hour: {it.get('title')}"))
+                    alarms[f"soon:{it['id']}:{day}"] = st
+                elif soon_on and typ in DEADLINE_TYPES:
+                    al.append(_alarm(120, f"Due in 2 hours: {it.get('title')}"))
+                    alarms[f"soon:{it['id']}:{day}"] = st
+            else:
+                after = (date.fromisoformat(span_end) + timedelta(days=1)).strftime("%Y%m%d")
+                when = [f"DTSTART;VALUE=DATE:{day.replace('-', '')}", f"DTEND;VALUE=DATE:{after}"]
+                if eve_on and typ in DAY_BEFORE_TYPES:
+                    al.append(_alarm(before_midnight, ("Due tomorrow: " if typ in DEADLINE_TYPES else "Tomorrow: ")
+                                     + (it.get("title") or "Untitled")))
+            if it.get("location"):
+                when.append(_ics_fold("LOCATION:" + _ics_text(it["location"])))
+            event(uid, title, when, desc, al)
+
+        for sub in it.get("subtasks") or []:
+            t = _clean_time(sub.get("time"))
+            if sub.get("done") or not t or not (first <= (sub.get("date") or "") <= last):
+                continue
+            start = _at(sub["date"], t)
+            end = start + timedelta(minutes=sub.get("minutes") or 60)
+            al = []
+            if sess_on:
+                al.append(_alarm(0, f"Time to work: {sub.get('title')}"))
+                alarms[f"session:{sub['id']}:{sub['date']}"] = t
+            desc2 = "\n".join(x for x in (sub.get("details"), f"For: {it.get('title')}") if x)
+            event(f"{it['id']}-s-{sub['id']}@daybook", "📖 " + (sub.get("title") or "Work session"),
+                  [f"DTSTART:{_utc(start)}", f"DTEND:{_utc(end)}"], desc2, al)
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n", alarms
+
+
+def feed_checked_in(alarms, device):
+    with LOCK:
+        save("calfeed_state", {"fetched": datetime.now().isoformat(timespec="seconds"),
+                               "device": (device or "")[:160], "alarms": alarms})
+
+
+def phone_has_alarm(key, hhmm, s, state, now):
+    """True if the phone calendar (as of its last check-in) will already alert for this, at this time."""
+    if not s.get("cal_feed_token") or not s.get("cal_replaces_ntfy"):
+        return False
+    try:
+        fetched = datetime.fromisoformat(state.get("fetched") or "")
+    except ValueError:
+        return False
+    if now - fetched > timedelta(hours=FEED_TRUST_HOURS):
+        return False
+    return (state.get("alarms") or {}).get(key) == hhmm
+
+
+def feed_status():
+    s = get_settings()
+    token = s.get("cal_feed_token") or ""
+    reachable = bool(s.get("phone_access")) and SERVER.get("host") == "0.0.0.0"
+    state = load("calfeed_state", {}) if token else {}
+    links = []
+    if token and reachable:
+        addrs = sorted(network_addresses(), key=lambda a: not a["ip"].startswith("100."))  # Tailscale first
+        for a in addrs:
+            page = f"http://{a['ip']}:{PORT}/feed/{token}"
+            links.append({**a, "page": page, "qr": qr_svg(page)})
+    return {"enabled": bool(token), "reachable": reachable, "phone_access": bool(s.get("phone_access")),
+            "links": links, "last_fetch": state.get("fetched"), "device": state.get("device"),
+            "alarms": len(state.get("alarms") or {}),
+            "soon_on": s.get("cal_soon_on", True), "sessions_on": s.get("cal_sessions_on", True),
+            "daybefore_on": s.get("cal_daybefore_on", True), "replaces_ntfy": bool(s.get("cal_replaces_ntfy")),
+            "evening": s.get("notify_evening") or "19:00", "notify_enabled": bool(s.get("notify_enabled"))}
+
+
+FEED_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Daybook calendar</title>
+<style>body{font-family:-apple-system,system-ui,sans-serif;max-width:30rem;margin:0 auto;padding:1.5rem;line-height:1.5;color:#1f2430}
+a.btn{display:block;text-align:center;background:#4f6bed;color:#fff;padding:.9rem;border-radius:.8rem;text-decoration:none;font-weight:600;font-size:1.1rem;margin:1.2rem 0}
+li{margin-bottom:.6rem}.warn{background:#fff4d6;border-radius:.6rem;padding:.6rem .8rem}code{word-break:break-all}</style></head>
+<body><h1>📅 Daybook on your iPhone Calendar</h1>
+<a class="btn" href="{webcal}">Subscribe in Calendar</a>
+<ol>
+<li>Tap <b>Subscribe in Calendar</b>, then <b>Subscribe</b>.</li>
+<li>If it says it can't connect using SSL, tap <b>Continue</b>. (The connection goes through Tailscale, which already encrypts it.)</li>
+<li class="warn"><b>Important:</b> on the next screen, turn <b>OFF</b> &ldquo;<b>Remove Alerts</b>&rdquo;. Otherwise your iPhone throws the reminders away. Then tap <b>Add</b> (or Done).</li>
+<li>Check it worked: open the Calendar app, tap an upcoming exam or deadline, and look for <b>Alert</b>.</li>
+</ol>
+<p>Missed the switch? Settings &rarr; Apps &rarr; Calendar &rarr; Calendar Accounts &rarr; Subscribed Calendars &rarr; Daybook &rarr; turn off <b>Remove Alerts</b>.</p>
+<p style="color:#666;font-size:.9rem">Keep this link private. Anyone who has it (and can reach your computer) can see your calendar. You can switch to a new link in Daybook's Settings.</p>
+</body></html>"""
 
 
 EXTRA_JOBS = [notify_tick]
@@ -1770,8 +1978,8 @@ class Handler(SimpleHTTPRequestHandler):
         if not get_settings().get("phone_access"):
             self._html(OFF_HTML, 403)
             return False
-        if path in ("/login", "/manifest.webmanifest") or path.startswith("/icons/"):
-            return True
+        if path in ("/login", "/manifest.webmanifest") or path.startswith(("/icons/", "/feed/")):
+            return True  # /feed/ checks its own secret link
         if valid_session(self._cookie()):
             return True
         if path.startswith("/api/"):
@@ -1835,6 +2043,30 @@ class Handler(SimpleHTTPRequestHandler):
         FAILED_LOGINS.setdefault(ip, []).append(time.time())
         return self._html(LOGIN_HTML.replace("{msg}", WRONG_CODE), 401)
 
+    # -- iPhone calendar subscription (secret link, no passcode: the Calendar app can't type one)
+    def _feed(self, path):
+        m = re.fullmatch(r"/feed/([A-Za-z0-9_-]{20,64})(\.ics)?", path)
+        token = get_settings().get("cal_feed_token") or ""
+        if not m or not token or not hmac.compare_digest(m.group(1), token):
+            return self.send_error(404)
+        if not m.group(2):
+            host = self.headers.get("Host") or ""
+            if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?", host):
+                host = f"localhost:{PORT}"
+            return self._html(FEED_PAGE.replace("{webcal}", f"webcal://{host}/feed/{token}.ics"))
+        with LOCK:
+            items = load("items", [])
+        text, alarms = build_feed(items)
+        if not self.is_local:
+            feed_checked_in(alarms, self.headers.get("User-Agent"))
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/calendar; charset=utf-8")
+        self.send_header("Content-Disposition", 'inline; filename="daybook.ics"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     # -- methods
     def do_GET(self):
         path = urlparse(self.path).path
@@ -1847,6 +2079,8 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/logout":
             end_session(self._cookie())
             return self._redirect("/login", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        if path.startswith("/feed/"):
+            return self._feed(path)
         if not path.startswith("/api/"):
             if path != "/" and path.endswith("/"):
                 return self.send_error(404)
@@ -1868,6 +2102,9 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/notify":
                 self._local_only()
                 return self._json(notify_status())
+            if path == "/api/calfeed":
+                self._local_only()
+                return self._json(feed_status())
             if path == "/api/backup":
                 with LOCK:
                     return self._json({"app": "daybook", "version": 1,
@@ -2095,6 +2332,25 @@ class Handler(SimpleHTTPRequestHandler):
                 title, msg, prio = "✅ Daybook notifications work!", "You'll get your morning summary and reminders here.", 3
             ntfy_send(title, msg, prio, click=open_url())
             return {"ok": True, "title": title, "message": msg}
+
+        # ---- iPhone calendar feed (computer only)
+        if path == "/api/calfeed" and method == "POST":
+            self._local_only()
+            with LOCK:
+                s = get_settings()
+                if "enabled" in body:
+                    s["cal_feed_token"] = secrets.token_urlsafe(24) if body["enabled"] else ""
+                    if not body["enabled"]:
+                        s["cal_replaces_ntfy"] = False
+                    save("calfeed_state", {})
+                if body.get("new_link") and s.get("cal_feed_token"):
+                    s["cal_feed_token"] = secrets.token_urlsafe(24)
+                    save("calfeed_state", {})
+                for k in ("soon_on", "sessions_on", "daybefore_on", "replaces_ntfy"):
+                    if k in body:
+                        s["cal_" + k] = bool(body[k])
+                save("settings", s)
+            return feed_status()
 
         # ---- Canvas
         if path == "/api/canvas" and method == "POST":
