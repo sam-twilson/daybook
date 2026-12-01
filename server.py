@@ -1838,6 +1838,9 @@ def build_feed(items, s=None, now=None):
                 else:
                     end = start + timedelta(hours=1)
                 when = [f"DTSTART:{_utc(start)}", f"DTEND:{_utc(end)}"]
+                if eve_on and typ == "test":  # exams: a heads-up the evening before, too
+                    al.append(_alarm(_mins(st) + before_midnight,
+                                     f"Tomorrow {_t12(st)}: {it.get('title')}"))
                 if soon_on and typ in SOON_TYPES:
                     al.append(_alarm(60, f"In 1 hour: {it.get('title')}"))
                     alarms[f"soon:{it['id']}:{day}"] = st

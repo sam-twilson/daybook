@@ -190,7 +190,7 @@ function drawFeed() {
     ${status}
     <div class="sys-block notify-prefs">
       <label class="check"><input type="checkbox" data-f="soon_on" ${f.soon_on ? 'checked' : ''}> Alert 1 hour before tests, appointments and events · 2 hours before timed deadlines</label>
-      <label class="check"><input type="checkbox" data-f="daybefore_on" ${f.daybefore_on ? 'checked' : ''}> Alert the evening before (${eve}) for all-day tests and deadlines</label>
+      <label class="check"><input type="checkbox" data-f="daybefore_on" ${f.daybefore_on ? 'checked' : ''}> Alert the evening before (${eve}) for every exam, and for deadlines with no time</label>
       <label class="check"><input type="checkbox" data-f="sessions_on" ${f.sessions_on ? 'checked' : ''}> Alert when a planned work session starts</label>
       ${f.notify_enabled ? `<label class="check"><input type="checkbox" data-f="replaces_ntfy" ${f.replaces_ntfy ? 'checked' : ''}> <b>Avoid doubles:</b> skip ntfy reminders that my iPhone calendar already has
         <span class="muted small">(only once you've checked an alert shows on your iPhone. The morning and evening summaries still come through ntfy. Anything changed since the phone last updated still gets an ntfy reminder.)</span></label>` : ''}

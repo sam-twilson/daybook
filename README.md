@@ -144,8 +144,8 @@ In **Settings → iPhone calendar alerts** (needs Phone access on), click **Set 
 4. Check it: open Calendar, tap an upcoming exam or deadline, and look for **Alert**.
 
 A "Daybook" calendar appears with your classes, events, deadlines and planned work sessions (2 weeks back to 4 months ahead), with alerts
-1 hour before tests, appointments and events, 2 hours before timed deadlines, the evening before all-day tests and deadlines, and when work
-sessions start. The phone keeps its own copy, so **the alerts go off even when your computer is off**. Changes reach the phone the next time it
+the evening before every exam (and 1 hour before it), 1 hour before appointments and events, 2 hours before timed deadlines, the evening
+before deadlines with no time, and when work sessions start. The phone keeps its own copy, so **the alerts go off even when your computer is off**. Changes reach the phone the next time it
 checks the link (roughly hourly) while your computer is on. It is read-only on the phone: make changes in Daybook.
 
 Once you've confirmed alerts show up on the iPhone, tick **Avoid doubles** so ntfy stops sending the same reminders. ntfy still sends the
