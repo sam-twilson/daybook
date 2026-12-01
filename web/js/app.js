@@ -5,6 +5,7 @@ import { initCalendar, renderCalendar } from './calendar.js';
 import { initTracker, renderTracker } from './tracker.js';
 import { initAdd, renderAdd, refreshAddMode } from './add.js';
 import { initSettings, renderSettings } from './settings.js';
+import { openAsk } from './ask.js';
 
 const VIEWS = {
   today: renderToday,
@@ -35,7 +36,33 @@ function drawAIStatus() {
   el.title = on ? 'Claude is connected' : 'Add a Claude API key in Settings to read screenshots, emails and files';
 }
 
+function drawOffline() {
+  const bar = document.getElementById('offline-bar');
+  const at = state.offline;
+  bar.hidden = !at;
+  document.body.classList.toggle('is-offline', !!at);
+  if (!at) return;
+  const when = at.getTime() ? at.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : 'earlier';
+  bar.innerHTML = `📴 Offline: your computer can't be reached. Showing your Daybook as of <b>${when}</b>. Viewing only.
+    <button class="linkish" id="offline-retry">Try again</button>`;
+  bar.querySelector('#offline-retry').onclick = async () => {
+    try { await loadAll(); emit(); emit('settings'); } catch { /* still offline */ }
+    if (state.offline) toast('Still offline', 'info', 2000);
+  };
+}
+
+// Badge on "+ Add" when things shared from the iPhone are waiting.
+export async function refreshInbox() {
+  try { state.inbox = await api('/api/inbox'); } catch { return; }
+  const tab = document.querySelector('.tabs a.tab-add');
+  if (tab) tab.dataset.count = state.inbox.length || '';
+}
+
 async function start() {
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  document.getElementById('ask-btn').addEventListener('click', openAsk);
   initToday(document.getElementById('view-today'));
   initCalendar(document.getElementById('view-calendar'));
   initTracker(document.getElementById('view-tracker'));
@@ -49,8 +76,13 @@ async function start() {
     return;
   }
   drawAIStatus();
+  drawOffline();
+  refreshInbox().then(() => {
+    if (state.inbox.length) toast(`📥 ${state.inbox.length} thing${state.inbox.length === 1 ? '' : 's'} shared from your iPhone to review in + Add`, 'info', 5000);
+  });
 
   onChange((what) => {
+    if (what === 'offline') { drawOffline(); return; }
     if (what === 'settings') { drawAIStatus(); refreshAddMode(); }
     if (current === 'today' || current === 'calendar' || current === 'tracker') VIEWS[current]();
   });
@@ -77,8 +109,10 @@ async function start() {
     if (document.visibilityState !== 'visible') return;
     const day = todayYmd();
     if (day !== lastDay) { lastDay = day; resetTodayToCurrentDay(); }
+    if (state.offline) { loadAll().then(() => { emit(); emit('settings'); }).catch(() => {}); }
     if (current === 'today') renderToday();
     syncCanvasIfStale();
+    refreshInbox();
   });
 }
 
@@ -88,7 +122,7 @@ let canvasLastTry = 0;
 let canvasLastError = '';
 async function syncCanvasIfStale() {
   const s = state.settings;
-  if (!s.canvas_connected || canvasSyncing) return;
+  if (!s.canvas_connected || canvasSyncing || state.offline) return;
   const last = s.canvas_last_sync ? new Date(s.canvas_last_sync).getTime() : 0;
   if (Date.now() - last < 60 * 60 * 1000) return;
   if (Date.now() - canvasLastTry < 15 * 60 * 1000) return; // failed recently: give it a break

@@ -4,6 +4,7 @@ import {
 } from './core.js';
 import { parseText } from './parser.js';
 import { openEditor } from './editor.js';
+import { refreshInbox } from './app.js';
 
 const MAX_FILE = 25 * 1024 * 1024;
 let root = null;
@@ -11,6 +12,7 @@ let attachments = [];   // { id, name, type, size, data (base64), preview }
 let drafts = [];        // proposed items awaiting review
 let result = null;      // { summary, notes_for_user, usage }
 let busy = false;
+let inboxId = null;      // the iPhone share being reviewed, if any
 let rendered = false;
 let n = 0;
 
@@ -50,6 +52,33 @@ export function renderAdd() {
   drawAttachments();
   drawReview();
   drawButtons();
+  refreshInbox().then(drawInbox);
+}
+
+function drawInbox() {
+  const el = root.querySelector('.inbox');
+  if (!el) return;
+  const list = state.inbox || [];
+  if (!list.length) { el.innerHTML = ''; return; }
+  el.innerHTML = `
+    <div class="card inbox-card">
+      <h2>📥 Shared from your iPhone <span class="pill">${list.length}</span></h2>
+      ${list.map((e) => `
+        <div class="inbox-row ${e.id === inboxId ? 'active' : ''}">
+          <div class="grow"><b>${esc(e.summary || e.what)}</b>
+            <div class="muted small">${e.items.length} found · ${esc(e.what)} · ${new Date(e.at).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</div></div>
+          <button class="btn btn-sm btn-primary" data-inbox="${esc(e.id)}">Review</button>
+          <button class="btn btn-sm btn-ghost" data-inbox-x="${esc(e.id)}">Dismiss</button>
+        </div>`).join('')}
+    </div>`;
+}
+
+async function closeInboxEntry(id) {
+  if (!id) return;
+  try { await api(`/api/inbox/${id}`, { method: 'DELETE' }); } catch { /* ignore */ }
+  if (inboxId === id) inboxId = null;
+  await refreshInbox();
+  drawInbox();
 }
 
 function shell() {
@@ -83,6 +112,7 @@ function shell() {
         <button class="btn btn-primary" data-a="go">✨ Understand</button>
       </div>
     </div>
+    <div class="inbox"></div>
     <div class="review"></div>`;
 }
 
@@ -172,6 +202,7 @@ async function run() {
     return toast('Reading screenshots, emails and files needs an AI key — add one in Settings. (Calendar .ics files work without it.)', 'error', 7000);
   }
   busy = true; drawButtons();
+  inboxId = null; drawInbox();
   try {
     let res = { items: [], summary: '', notes_for_user: '' };
     if (ai || attachments.length) {
@@ -302,6 +333,24 @@ function onChange(e) {
 
 async function onClick(e) {
   if (e.target.type === 'file') return;
+  const ib = e.target.closest('[data-inbox]');
+  if (ib) {
+    const entry = state.inbox.find((x) => x.id === ib.dataset.inbox);
+    if (!entry) return;
+    inboxId = entry.id;
+    drafts = entry.items.map((it) => ({ ...blankItem(), ...it, _k: ++n, _include: true }));
+    markDuplicates();
+    result = { summary: entry.summary, notes_for_user: entry.notes_for_user };
+    drawInbox(); drawReview();
+    root.querySelector('.review')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  const ibx = e.target.closest('[data-inbox-x]');
+  if (ibx) {
+    if (inboxId === ibx.dataset.inboxX) { drafts = []; result = null; drawReview(); }
+    await closeInboxEntry(ibx.dataset.inboxX);
+    return;
+  }
   const rm = e.target.closest('[data-rm]');
   if (rm) {
     attachments = attachments.filter((a) => a.id !== +rm.dataset.rm);
@@ -319,7 +368,7 @@ async function onClick(e) {
     attachments = [];
     drawAttachments(); drawButtons();
   }
-  if (a === 'discard') { drafts = []; result = null; drawReview(); }
+  if (a === 'discard') { drafts = []; result = null; drawReview(); if (inboxId) await closeInboxEntry(inboxId); }
   if (a === 'details') {
     const d = draftOf(e.target);
     openEditor(d, {
@@ -338,6 +387,7 @@ async function onClick(e) {
       await addItems(chosen);
       toast(`Added ${chosen.length} item${chosen.length === 1 ? '' : 's'} ✓`, 'success');
       drafts = []; result = null;
+      if (inboxId) await closeInboxEntry(inboxId);
       root.querySelector('textarea[name="text"]').value = '';
       attachments = [];
       renderAdd();

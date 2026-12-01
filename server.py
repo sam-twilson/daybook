@@ -53,6 +53,17 @@ except ImportError:  # QR codes are a nicety; phone access works without them
     qrcode = None
 
 try:
+    from PIL import Image  # resizing / converting shared photos
+    try:
+        import pillow_heif  # iPhone photos (HEIC)
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        pillow_heif = None
+except ImportError:
+    Image = None
+    pillow_heif = None
+
+try:
     from zoneinfo import ZoneInfo
 except ImportError:
     ZoneInfo = None
@@ -86,6 +97,8 @@ DEFAULT_SETTINGS = {
     "model_extract": "",  # "" = use the main model
     "model_digest": "",
     "model_plan": "",
+    "model_ask": "",
+    "share_token": "",  # secret part of the iPhone Share link ("" = off)
     "auto_briefing": True,
     "api_key": "",
     "week_starts_monday": False,
@@ -177,6 +190,7 @@ def public_settings():
     for k in ("passcode_hash", "passcode_salt"):
         s.pop(k, None)
     s["cal_feed_on"] = bool(s.pop("cal_feed_token", ""))
+    s["share_on"] = bool(s.pop("share_token", ""))
     feed = s.pop("canvas_feed_url", "") or ""
     s["canvas_connected"] = bool(feed)
     s["canvas_feed_hint"] = urlparse(feed).netloc if feed else ""
@@ -671,8 +685,55 @@ def ask_claude(system, content, schema, effort="medium", max_tokens=16000, task=
     pin, pout = PRICING.get(model, (4.0, 20.0))
     in_tok = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) + (getattr(u, "cache_creation_input_tokens", 0) or 0)
     cost = in_tok / 1e6 * pin + (u.output_tokens or 0) / 1e6 * pout
+    record_usage(task, model, in_tok, u.output_tokens or 0, cost)
     return data, {"model": getattr(resp, "model", model), "input_tokens": in_tok,
                   "output_tokens": u.output_tokens, "est_cost_usd": round(cost, 4)}
+
+
+USAGE_LOCK = threading.Lock()
+USAGE_TASKS = {"extract": "Reading (+ Add & iPhone Share)", "digest": "Morning briefing", "plan": "Plan it",
+               "ask": "Ask Daybook", "other": "Connection tests"}
+
+
+def record_usage(task, model, in_tok, out_tok, cost):
+    """Keep a running monthly total per task (an estimate; the Anthropic Console has the real bill)."""
+    try:
+        month = date.today().strftime("%Y-%m")
+        with USAGE_LOCK:
+            u = load("ai_usage", {})
+            row = u.setdefault(month, {}).setdefault(task if task in USAGE_TASKS else "other",
+                                                     {"calls": 0, "cost": 0.0, "input_tokens": 0, "output_tokens": 0, "models": {}})
+            row["calls"] += 1
+            row["cost"] = round(row["cost"] + cost, 6)
+            row["input_tokens"] += in_tok
+            row["output_tokens"] += out_tok
+            row["models"][model] = row["models"].get(model, 0) + 1
+            for old in sorted(u)[:-13]:  # keep about a year
+                u.pop(old, None)
+            save("ai_usage", u)
+    except Exception as e:  # never let bookkeeping break an AI feature
+        sys.stderr.write(f"[usage] {e}\n")
+
+
+def usage_status():
+    u = load("ai_usage", {})
+    today = date.today()
+    this_m = today.strftime("%Y-%m")
+    last_m = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+
+    def month(m):
+        rows = u.get(m, {})
+        tasks = [{"task": k, "label": USAGE_TASKS[k], **rows[k]} for k in USAGE_TASKS if k in rows]
+        return {"month": m, "cost": round(sum(r["cost"] for r in tasks), 6),
+                "calls": sum(r["calls"] for r in tasks), "tasks": tasks}
+
+    cur = month(this_m)
+    days = today.day
+    import calendar as _cal
+    in_month = _cal.monthrange(today.year, today.month)[1]
+    cur["projected"] = round(cur["cost"] / days * in_month, 6) if days else 0
+    return {"this_month": cur, "last_month": month(last_m),
+            "all_time": round(sum(r["cost"] for m in u.values() for r in m.values()), 6)}
 
 
 def _str(desc=None):
@@ -1017,6 +1078,131 @@ def make_plan(body):
     return {"plan": data, "usage": usage, "item": it}
 
 
+ASK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reply": _str("Your answer to the user, short and friendly. Plain text, use line breaks for lists."),
+        "actions": {
+            "type": "array",
+            "description": "Changes to make. Empty if the user only asked a question. The user confirms them before anything changes.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["add", "update", "delete", "complete", "uncomplete",
+                                                      "move_session", "add_session", "complete_session", "delete_session"]},
+                    "label": _str("One short line describing this change for the user, e.g. 'Move \"Draft intro\" to Thu 3 PM'."),
+                    "item_id": _str("Existing item id, or empty string for add."),
+                    "session_id": _str("Existing work-session id, or empty string."),
+                    "title": _str("New/changed title, or empty string to leave unchanged."),
+                    "type": {"type": "string", "enum": ITEM_TYPES + [""]},
+                    "date": _str("YYYY-MM-DD, or empty string to leave unchanged."),
+                    "start_time": _str("HH:MM 24-hour, 'none' to make it all-day/untimed, or empty string to leave unchanged."),
+                    "end_time": _str("HH:MM 24-hour, 'none' to clear, or empty string to leave unchanged."),
+                    "minutes": {"type": "integer", "description": "Work-session length in minutes, or 0 to leave unchanged."},
+                    "location": _str("Location, or empty string to leave unchanged."),
+                    "note": _str("Text to add to the item's notes/description, or empty string."),
+                },
+                "required": ["op", "label", "item_id", "session_id", "title", "type", "date", "start_time",
+                             "end_time", "minutes", "location", "note"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["reply", "actions"],
+    "additionalProperties": False,
+}
+
+ASK_SYSTEM = """You are Daybook's assistant: a student's personal planner. You can answer questions about their schedule and propose changes.
+You get the current date/time, their items (classes, tests, assignments, projects, events, appointments, reminders) and planned work sessions, each with an id.
+
+Answering:
+- Answer from the data only. Never invent items, dates or details. If something isn't in the data, say so.
+- Be concise and concrete: dates as "Thu Dec 3", times as "10 AM". Lists are fine.
+- "This week" means today through the coming Sunday unless they say otherwise.
+
+Changing things (only when the user asks for a change, or clearly implies one like "I'm sick today, push everything"):
+- Put each change in actions; the user reviews and confirms them, so describe the plan in reply ("Here's what I'd move:").
+- Use existing ids exactly. For new items use op "add" with title, type, date and times.
+- Work sessions belong to an item: use move_session / complete_session / delete_session with item_id AND session_id, or add_session with item_id, title, date, start_time, minutes.
+- When moving work, pick free times: avoid overlaps with timed items and other sessions, keep sessions before the item's due date, stay between 8 AM and 10 PM unless told otherwise.
+- Don't change dates of repeating items (classes); explain instead.
+- Canvas items (marked [canvas]) get their due dates from Canvas: don't move those deadlines; you may mark them done or move their work sessions.
+- Leave fields you aren't changing as empty strings (and minutes 0)."""
+
+
+def _ask_context(items, today):
+    first = (date.fromisoformat(today) - timedelta(days=14)).isoformat()
+    lines = []
+    for it in sorted(items, key=lambda x: (x.get("date") or "", x.get("start_time") or "")):
+        repeating = (it.get("repeat") or "none") != "none"
+        last_day = it.get("repeat_until") if repeating else (it.get("end_date") or it.get("date") or "")
+        if it.get("done") and (it.get("date") or "") < first:
+            continue
+        if repeating and last_day and last_day < today:
+            continue
+        if not repeating and (last_day or "") < first and (it.get("done") or it.get("type") not in ("assignment", "project", "reminder")):
+            continue  # long over (unfinished homework stays, so "what's overdue?" works)
+        when = it.get("date", "")
+        if it.get("end_date"):
+            when += f" to {it['end_date']}"
+        if it.get("start_time"):
+            when += f" {it['start_time']}" + (f"-{it['end_time']}" if it.get("end_time") else "")
+        if repeating:
+            days = ",".join("SMTWTFS"[d] for d in it.get("repeat_days") or [])
+            when = f"repeats {it['repeat']}" + (f" on {days}" if days else "") + f" from {it['date']}" + (
+                f" until {it['repeat_until']}" if it.get("repeat_until") else "") + (f" at {it['start_time']}" if it.get("start_time") else "")
+        flags = " [done]" if it.get("done") else ""
+        flags += " [canvas]" if str(it.get("ext_id", "")).startswith("canvas:") else ""
+        extra = " | ".join(x for x in (it.get("category"), it.get("location")) if x)
+        lines.append(f"- id={it['id']} | {it.get('type')} | {it.get('title')} | {when}{flags}" + (f" | {extra}" if extra else ""))
+        for st in it.get("subtasks") or []:
+            if st.get("date") or not st.get("done"):
+                lines.append(f"    session id={st['id']} | {st.get('title')} | {st.get('date') or 'no date'}"
+                             + (f" {st['time']}" if st.get("time") else "") + (f" ({st['minutes']} min)" if st.get("minutes") else "")
+                             + (" [done]" if st.get("done") else ""))
+    return "\n".join(lines) or "(no items)"
+
+
+def ask_daybook(body):
+    question = str(body.get("question") or "").strip()[:4000]
+    if not question:
+        raise ValueError("Type a question first.")
+    now_str = body.get("now") or datetime.now().isoformat(timespec="minutes")
+    try:
+        now = datetime.fromisoformat(now_str)
+    except ValueError:
+        now = datetime.now()
+    with LOCK:
+        items = load("items", [])
+    history = []
+    for m in (body.get("history") or [])[-8:]:
+        if m.get("role") in ("user", "assistant") and m.get("text"):
+            history.append(f"{'User' if m['role'] == 'user' else 'You'}: {str(m['text'])[:1500]}")
+    content = [{"type": "text", "text":
+                f"Now: {now.strftime('%A, %B %d, %Y, %I:%M %p').replace(' 0', ' ')} (today = {now.date().isoformat()}).\n\n"
+                f"Items and work sessions:\n{_ask_context(items, now.date().isoformat())}\n\n"
+                + (("Conversation so far:\n" + "\n".join(history) + "\n\n") if history else "")
+                + f"User: {question}"}]
+    data, usage = ask_claude(ASK_SYSTEM, content, ASK_SCHEMA, effort="medium", max_tokens=12000, task="ask")
+    ids = {it["id"]: it for it in items}
+    good = []
+    for a in data.get("actions") or []:
+        if a.get("op") != "add" and a.get("item_id") not in ids:
+            continue  # never act on an id that doesn't exist
+        if a.get("op") in ("move_session", "complete_session", "delete_session") and not any(
+                st.get("id") == a.get("session_id") for st in ids[a["item_id"]].get("subtasks") or []):
+            continue
+        for f in ("date",):
+            if a.get(f) and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", a[f]):
+                a[f] = ""
+        for f in ("start_time", "end_time"):
+            if a.get(f) and a[f] != "none":
+                v = "0" + a[f] if len(a[f]) == 4 else a[f]
+                a[f] = v if re.fullmatch(HHMM, v) else ""
+        good.append(a)
+    return {"reply": data.get("reply") or "", "actions": good, "usage": usage}
+
+
 def test_key():
     data, usage = ask_claude("Reply with the requested JSON.", [{"type": "text", "text": "Say ok."}],
                              {"type": "object", "properties": {"ok": {"type": "string"}},
@@ -1147,8 +1333,92 @@ def phone_status():
             addrs.append({**a, "url": url, "qr": qr_svg(url)})
     with LOCK:
         phones = len(load("sessions", {}))
+    ts = tailscale_info()
+    if ts.get("url") and s.get("phone_access"):
+        addrs.insert(0, {"ip": ts["dns"], "label": "Secure address (https) - works anywhere, and Daybook opens even when this computer is off",
+                         "url": ts["url"], "qr": qr_svg(ts["url"]), "secure": True})
     return {"enabled": bool(s.get("phone_access")), "has_passcode": bool(s.get("passcode_hash")),
-            "listening_all": listening_all, "addresses": addrs, "phones_signed_in": phones}
+            "listening_all": listening_all, "addresses": addrs, "phones_signed_in": phones, "tailscale": ts}
+
+
+TS_CACHE = {"at": 0, "info": None}
+
+
+def tailscale_exe():
+    for c in (shutil.which("tailscale"), r"C:\Program Files\Tailscale\tailscale.exe",
+              r"C:\Program Files (x86)\Tailscale\tailscale.exe", "/usr/bin/tailscale",
+              "/Applications/Tailscale.app/Contents/MacOS/Tailscale"):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+
+def _ts(*args, timeout=10):
+    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    return subprocess.run([tailscale_exe(), *args], capture_output=True, text=True, timeout=timeout,
+                          creationflags=flags, encoding="utf-8", errors="ignore")
+
+
+def tailscale_info(fresh=False):
+    """Is Tailscale here, and is the secure (https) address for Daybook switched on?"""
+    if not fresh and TS_CACHE["info"] and time.time() - TS_CACHE["at"] < 60:
+        return TS_CACHE["info"]
+    info = {"installed": False, "dns": "", "https_ready": False, "serving": False, "url": ""}
+    if tailscale_exe():
+        info["installed"] = True
+        try:
+            st = json.loads(_ts("status", "--json").stdout or "{}")
+            info["dns"] = ((st.get("Self") or {}).get("DNSName") or "").rstrip(".")
+            info["https_ready"] = bool(st.get("CertDomains"))
+            serve = _ts("serve", "status", "--json").stdout or "{}"
+            info["serving"] = bool(re.search(rf"(127\.0\.0\.1|localhost):{PORT}\b", serve))
+            if info["serving"] and info["dns"]:
+                info["url"] = f"https://{info['dns']}/"
+        except Exception:
+            pass
+    TS_CACHE.update(at=time.time(), info=info)
+    return info
+
+
+def set_secure_address(enable):
+    if not tailscale_exe():
+        raise ValueError("Tailscale isn't installed on this computer.")
+    if not enable:
+        _ts("serve", "--https=443", "off")
+        return {"ok": True, **tailscale_info(fresh=True)}
+    flags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.Popen([tailscale_exe(), "serve", "--bg", f"http://127.0.0.1:{PORT}"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, creationflags=flags, encoding="utf-8", errors="ignore")
+    out = []
+
+    def read():
+        for line in proc.stdout:
+            out.append(line)
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        proc.wait(timeout=25)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    text = "".join(out)
+    m = re.search(r"https://login\.tailscale\.com/\S+", text)
+    info = tailscale_info(fresh=True)
+    if info["serving"]:
+        return {"ok": True, **info}
+    if m:
+        return {"ok": False, "approve_url": m.group(0), **info}
+    raise ValueError("Tailscale said: " + (text.strip()[:300] or "no answer"))
+
+
+def phone_bases():
+    """Addresses a phone can use, best first: the secure Tailscale address, then plain ones."""
+    out = []
+    ts = tailscale_info()
+    if ts.get("url") and get_settings().get("phone_access"):
+        out.append((ts["url"], "Secure Tailscale address (https) - works anywhere"))
+    if get_settings().get("phone_access") and SERVER.get("host") == "0.0.0.0":
+        for a in sorted(network_addresses(), key=lambda a: not a["ip"].startswith("100.")):
+            out.append((f"http://{a['ip']}:{PORT}/", a["label"]))
+    return out
 
 
 def bind_host():
@@ -1541,7 +1811,11 @@ def ntfy_send(title, message, priority=3, click=None, settings=None):
 
 def open_url():
     """Link a notification opens: your Daybook, if your phone can reach it."""
-    if not get_settings().get("phone_access") or SERVER.get("host") != "0.0.0.0":
+    if not get_settings().get("phone_access"):
+        return None
+    if tailscale_info().get("url"):
+        return tailscale_info()["url"]
+    if SERVER.get("host") != "0.0.0.0":
         return None
     addrs = network_addresses()
     tail = [a for a in addrs if a["ip"].startswith("100.")]
@@ -1743,6 +2017,142 @@ def new_topic():
     return "daybook-" + secrets.token_urlsafe(15).replace("_", "x").replace("-", "y").lower()
 
 
+# --------------------------------------------------------------------------- iPhone Share (Shortcut)
+# The iPhone Share button sends a screenshot, photo, PDF or text here; Claude reads it and the results
+# wait in the + Add tab for you to review.
+
+def sniff_upload(raw, ctype="", name=""):
+    """Work out what an upload is from its first bytes. Returns (mime, extension)."""
+    ctype = (ctype or "").split(";")[0].strip().lower()
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png", ".png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", ".jpg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", ".gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if raw[4:8] == b"ftyp" and raw[8:12] in (b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1", b"avif"):
+        return "image/heic", ".heic"
+    if raw[:5] == b"%PDF-":
+        return "application/pdf", ".pdf"
+    if raw[:2] == b"PK" and (name.lower().endswith(".docx") or b"word/" in raw[:4000]):
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"
+    if raw[:15].lower().startswith((b"begin:vcalendar", b"\xef\xbb\xbfbegin:vcal")):
+        return "text/calendar", ".ics"
+    if ctype in ("message/rfc822",) or name.lower().endswith(".eml"):
+        return "message/rfc822", ".eml"
+    return "text/plain", ".txt"
+
+
+def prepare_image(raw, mime):
+    """Convert iPhone photos (HEIC) to JPEG and shrink big images. Returns (bytes, mime)."""
+    if Image is None:
+        if mime == "image/heic":
+            raise ValueError("This is an iPhone photo (HEIC). Run start.bat once so Daybook can install the photo reader.")
+        return raw, mime
+    if mime not in ("image/heic",) and len(raw) < 1_500_000:
+        return raw, mime
+    try:
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+    except Exception:
+        if mime == "image/heic":
+            raise ValueError("Couldn't read that iPhone photo.")
+        return raw, mime
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    img.thumbnail((2000, 2000))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85)
+    return out.getvalue(), "image/jpeg"
+
+
+def share_receive(raw, ctype="", name=""):
+    if not raw:
+        raise ValueError("Nothing was shared.")
+    mime, ext = sniff_upload(raw, ctype, name)
+    if mime.startswith("image/"):
+        raw, mime = prepare_image(raw, mime)
+        ext = ".jpg" if mime == "image/jpeg" else ext
+    fname = (re.sub(r"[^\w.\- ]", "", name)[:80] or f"shared-{datetime.now():%H%M%S}")
+    if not fname.lower().endswith(ext):
+        fname = os.path.splitext(fname)[0] + ext
+    if mime == "text/plain":
+        text = raw.decode("utf-8", "ignore").strip()
+        body = {"text": text, "files": []}
+        what = (text[:60] + "...") if len(text) > 60 else text
+    else:
+        body = {"text": "", "files": [{"name": fname, "type": mime, "data": base64.b64encode(raw).decode()}]}
+        what = fname
+    if not ai_ready() and mime != "text/calendar":
+        raise ValueError("Daybook's AI is off. Add an API key in Settings on your computer.")
+    body["now"] = datetime.now().isoformat(timespec="minutes")
+    res = extract_items(body)
+    entry = {"id": uuid.uuid4().hex[:12], "at": datetime.now().isoformat(timespec="seconds"), "what": what,
+             "summary": res.get("summary") or "", "notes_for_user": res.get("notes_for_user") or "",
+             "items": res.get("items") or [], "usage": res.get("usage")}
+    if entry["items"]:
+        with LOCK:
+            inbox = load("inbox", [])
+            inbox.append(entry)
+            save("inbox", inbox[-50:])
+    return entry
+
+
+def share_reply_text(entry):
+    items = entry["items"]
+    if not items:
+        return "Daybook didn't find anything to schedule in that." + (f"\n{entry['notes_for_user']}" if entry["notes_for_user"] else "")
+    lines = []
+    for it in items[:5]:
+        try:
+            d = date.fromisoformat(it.get("date") or "").strftime("%a %b %d").replace(" 0", " ")
+        except ValueError:
+            d = ""
+        t = _t12(it["start_time"]) if re.fullmatch(HHMM, it.get("start_time") or "") else ""
+        lines.append(f"• {it.get('title')} – {d} {t}".strip())
+    more = f"\n…and {len(items) - 5} more" if len(items) > 5 else ""
+    return (f"Found {len(items)}:\n" + "\n".join(lines) + more + "\n\nOpen Daybook → + Add to review and save.")
+
+
+def share_status():
+    s = get_settings()
+    token = s.get("share_token") or ""
+    links = []
+    if token:
+        for base, label in phone_bases():
+            page = f"{base}share/{token}"
+            links.append({"label": label, "page": page, "qr": qr_svg(page) if not links else ""})
+    return {"enabled": bool(token), "phone_access": bool(s.get("phone_access")), "links": links,
+            "ai_ready": ai_ready(), "photo_support": pillow_heif is not None}
+
+
+SHARE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Daybook Share</title>
+<style>body{font-family:-apple-system,system-ui,sans-serif;max-width:32rem;margin:0 auto;padding:1.5rem;line-height:1.5;color:#1f2430}
+.url{background:#eef1ff;border-radius:.6rem;padding:.7rem;word-break:break-all;font-family:ui-monospace,monospace;font-size:.85rem}
+button{display:block;width:100%;background:#4f6bed;color:#fff;border:0;padding:.9rem;border-radius:.8rem;font-weight:600;font-size:1.05rem;margin:.8rem 0 1.4rem}
+li{margin-bottom:.7rem}b.a{background:#f1f1f4;padding:0 .3rem;border-radius:.3rem}.tip{color:#666;font-size:.9rem}</style></head>
+<body><h1>📤 Share to Daybook</h1>
+<p>This adds <b>Daybook</b> to your iPhone's Share button. Share a screenshot, photo, PDF or text, and Daybook reads it and saves what it finds for you to review.</p>
+<p><b>1. Copy your private link:</b></p>
+<div class="url" id="u">{url}</div>
+<button onclick="navigator.clipboard.writeText(document.getElementById('u').textContent).then(()=>{this.textContent='Copied ✓'})">Copy link</button>
+<p><b>2. Make the shortcut</b> (one time, about 2 minutes). Open the <b>Shortcuts</b> app → tap <b>+</b>:</p>
+<ol>
+<li>Tap the name at the top → rename it <b>Daybook</b>. Tap the <b>ⓘ</b> (or the name's menu) → turn on <b>Show in Share Sheet</b>.</li>
+<li>At the top it now says <i>Receive <b>Any</b> input from Share Sheet</i>. Tap <b>Any</b> and leave just <b>Images</b>, <b>PDFs</b>, <b>Text</b> and <b>Files</b> (optional).</li>
+<li>Search actions for <b class="a">Get Contents of URL</b> and add it. Tap <b>URL</b> → paste your link.</li>
+<li>Tap the <b>›</b> arrow on that action: <b>Method</b> = <b>POST</b>, <b>Request Body</b> = <b>File</b>, and set <b>File</b> to <b>Shortcut Input</b>.</li>
+<li>Add the action <b class="a">Show Notification</b> (or <b class="a">Show Result</b>) and set it to <b>Contents of URL</b>.</li>
+<li>Tap <b>Done</b>.</li>
+</ol>
+<p><b>3. Try it:</b> take a screenshot → tap it → Share (□↑) → <b>Daybook</b>. After a few seconds you'll see what it found. Then open Daybook → <b>+ Add</b> to review and save.</p>
+<p class="tip">Tailscale must be on (it is, if this page opened). Share one screenshot at a time. Keep the link private: anyone with it could send things into your Daybook's review list.</p>
+</body></html>"""
+
+
 # --------------------------------------------------------------------------- iPhone calendar feed
 # A private calendar link your phone's Calendar app subscribes to. The phone keeps its own copy,
 # so the alerts built into it go off even when this computer is off.
@@ -1909,11 +2319,11 @@ def feed_status():
     reachable = bool(s.get("phone_access")) and SERVER.get("host") == "0.0.0.0"
     state = load("calfeed_state", {}) if token else {}
     links = []
-    if token and reachable:
-        addrs = sorted(network_addresses(), key=lambda a: not a["ip"].startswith("100."))  # Tailscale first
-        for a in addrs:
-            page = f"http://{a['ip']}:{PORT}/feed/{token}"
-            links.append({**a, "page": page, "qr": qr_svg(page)})
+    if token:
+        for base, label in phone_bases():
+            page = f"{base}feed/{token}"
+            links.append({"label": label, "page": page, "ip": base, "qr": qr_svg(page) if not links else ""})
+    reachable = reachable or bool(links)
     return {"enabled": bool(token), "reachable": reachable, "phone_access": bool(s.get("phone_access")),
             "links": links, "last_fetch": state.get("fetched"), "device": state.get("device"),
             "alarms": len(state.get("alarms") or {}),
@@ -1968,8 +2378,20 @@ class Handler(SimpleHTTPRequestHandler):
 
     # -- who is asking?
     @property
+    def proxied(self):
+        """Came through `tailscale serve` (the secure address): that's another device, not this computer."""
+        return is_loopback(self.client_address[0]) and bool(
+            self.headers.get("Tailscale-User-Login") or self.headers.get("X-Forwarded-For"))
+
+    @property
     def is_local(self):
-        return is_loopback(self.client_address[0])
+        return is_loopback(self.client_address[0]) and not self.proxied
+
+    @property
+    def client_ip(self):
+        if self.proxied:
+            return (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip() or "proxy"
+        return self.client_address[0]
 
     def _cookie(self):
         try:
@@ -1991,8 +2413,8 @@ class Handler(SimpleHTTPRequestHandler):
         if not get_settings().get("phone_access"):
             self._html(OFF_HTML, 403)
             return False
-        if path in ("/login", "/manifest.webmanifest") or path.startswith(("/icons/", "/feed/")):
-            return True  # /feed/ checks its own secret link
+        if path in ("/login", "/manifest.webmanifest") or path.startswith(("/icons/", "/feed/", "/share/")):
+            return True  # /feed/ and /share/ check their own secret link
         if valid_session(self._cookie()):
             return True
         if path.startswith("/api/"):
@@ -2042,7 +2464,7 @@ class Handler(SimpleHTTPRequestHandler):
     def _login(self):
         if self.is_local:
             return self._redirect("/")
-        ip = self.client_address[0]
+        ip = self.client_ip
         if login_blocked(ip):
             return self._html(LOGIN_HTML.replace("{msg}", TOO_MANY), 429)
         n = min(int(self.headers.get("Content-Length") or 0), 4096)
@@ -2051,7 +2473,8 @@ class Handler(SimpleHTTPRequestHandler):
         if check_passcode(code):
             FAILED_LOGINS.pop(ip, None)
             token = new_session(self.headers.get("User-Agent") or "phone")
-            cookie = f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax"
+            cookie = f"{SESSION_COOKIE}={token}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax" + (
+                "; Secure" if self.proxied else "")
             return self._redirect("/", cookie)
         FAILED_LOGINS.setdefault(ip, []).append(time.time())
         return self._html(LOGIN_HTML.replace("{msg}", WRONG_CODE), 401)
@@ -2094,6 +2517,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self._redirect("/login", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         if path.startswith("/feed/"):
             return self._feed(path)
+        if path.startswith("/share/"):
+            token = self._share_token(path)
+            if not token:
+                return self.send_error(404)
+            host = self.headers.get("Host") or ""
+            if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?", host):
+                host = f"localhost:{PORT}"
+            scheme = "https" if self.proxied else "http"
+            return self._html(SHARE_PAGE.replace("{url}", f"{scheme}://{host}/share/{token}"))
         if not path.startswith("/api/"):
             if path != "/" and path.endswith("/"):
                 return self.send_error(404)
@@ -2118,6 +2550,14 @@ class Handler(SimpleHTTPRequestHandler):
             if path == "/api/calfeed":
                 self._local_only()
                 return self._json(feed_status())
+            if path == "/api/share":
+                self._local_only()
+                return self._json(share_status())
+            if path == "/api/inbox":
+                with LOCK:
+                    return self._json(load("inbox", []))
+            if path == "/api/ai-usage":
+                return self._json(usage_status())
             if path == "/api/backup":
                 with LOCK:
                     return self._json({"app": "daybook", "version": 1,
@@ -2127,7 +2567,41 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"error": str(e)}, 403)
         return self._json({"error": "not found"}, 404)
 
+    def _share_token(self, path):
+        m = re.fullmatch(r"/share/([A-Za-z0-9_-]{20,64})", path)
+        token = get_settings().get("share_token") or ""
+        return token if (m and token and hmac.compare_digest(m.group(1), token)) else None
+
+    def _text(self, text, status=200):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _share_post(self, path):
+        if not self._share_token(path):
+            return self.send_error(404)
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            return self._text("That's too big to send (limit 60 MB).")
+        raw = self.rfile.read(n)
+        name = (parse_qs(urlparse(self.path).query).get("name") or [""])[0]
+        try:
+            entry = share_receive(raw, self.headers.get("Content-Type") or "", name)
+            return self._text(share_reply_text(entry))
+        except (AIError, ValueError) as e:
+            return self._text(f"Daybook couldn't read that: {e}")
+        except Exception as e:
+            sys.stderr.write(f"[share] {e!r}\n")
+            return self._text("Daybook hit a problem reading that. Try again, or add it in Daybook directly.")
+
     def do_POST(self):
+        if urlparse(self.path).path.startswith("/share/"):
+            if self._gate(urlparse(self.path).path):
+                self._share_post(urlparse(self.path).path)
+            return
         if urlparse(self.path).path == "/login":
             if self._gate("/login"):
                 self._login()
@@ -2232,11 +2706,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self._local_only()
             with LOCK:
                 s = get_settings()
-                for k in ("model", "model_extract", "model_digest", "model_plan"):
+                for k in ("model", "model_extract", "model_digest", "model_plan", "model_ask"):
                     if k in body and body[k] not in PRICING and not (k != "model" and body[k] == ""):
                         raise ValueError("Unknown model.")
                 for k in ("name", "location", "units", "model", "model_extract", "model_digest", "model_plan",
-                          "auto_briefing", "week_starts_monday"):
+                          "model_ask", "auto_briefing", "week_starts_monday"):
                     if k in body:
                         s[k] = body[k]
                 if "api_key" in body:
@@ -2350,6 +2824,29 @@ class Handler(SimpleHTTPRequestHandler):
             ntfy_send(title, msg, prio, click=open_url())
             return {"ok": True, "title": title, "message": msg}
 
+        # ---- iPhone Share (computer only to set up)
+        if path == "/api/share" and method == "POST":
+            self._local_only()
+            with LOCK:
+                s = get_settings()
+                if "enabled" in body:
+                    s["share_token"] = secrets.token_urlsafe(24) if body["enabled"] else ""
+                if body.get("new_link") and s.get("share_token"):
+                    s["share_token"] = secrets.token_urlsafe(24)
+                save("settings", s)
+            return share_status()
+        if path.startswith("/api/inbox/") and method == "DELETE":
+            eid = path.rsplit("/", 1)[1]
+            with LOCK:
+                inbox = load("inbox", [])
+                save("inbox", [e for e in inbox if e.get("id") != eid])
+            return {"ok": True}
+
+        # ---- secure address (tailscale serve)
+        if path == "/api/secure-address" and method == "POST":
+            self._local_only()
+            return set_secure_address(bool(body.get("enabled")))
+
         # ---- iPhone calendar feed (computer only)
         if path == "/api/calfeed" and method == "POST":
             self._local_only()
@@ -2417,6 +2914,8 @@ class Handler(SimpleHTTPRequestHandler):
             return extract_items(body)
         if path == "/api/plan" and method == "POST":
             return make_plan(body)
+        if path == "/api/ask" and method == "POST":
+            return ask_daybook(body)
         if path == "/api/digest" and method == "POST":
             return make_digest(body)
         return None

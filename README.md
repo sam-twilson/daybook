@@ -51,6 +51,8 @@ Tips:
   each use a different model, or "Same as main model". A good mix: Haiku 5.5 for reading and the briefing, Sonnet 5.5 or Opus 5.5
   for Plan it (the hardest job). Prices per million tokens in/out: Haiku $0.10/$0.50, Sonnet $2/$10, Opus $4/$20.
 - In the Anthropic Console, set a **monthly spend limit** so there are never surprises.
+- **💵 AI spending** in Settings → AI shows this month's cost so far, a projection for the month, and last month, split by task
+  and model. It's Daybook's own estimate; the Console's **Usage** page is the real bill.
 - Your key is stored only in `data/settings.json` on this computer. Don't share that file.
 
 ## 4. Connect Canvas (recommended)
@@ -88,6 +90,19 @@ To protect you, a phone **can't** change your API key, phone access or Canvas li
 **Away from home (school, mobile data):** install the free **Tailscale** app on your computer *and* your phone, and sign in
 to the same account on both. A second "Tailscale" address and QR code will show up in Settings. It works from anywhere and is encrypted.
 
+### 🔒 Secure address: Daybook on your phone even when the computer is off
+
+With Tailscale installed, **Settings → Phone access** offers **Turn on secure address**. It gives Daybook a private https address on
+your Tailscale (like `https://your-computer.tailXXXX.ts.net`). Because it's https, your phone keeps a saved copy of Daybook:
+when your computer is off or unreachable, Daybook still opens and shows your schedule, tracker and last briefing with an
+**📴 Offline** bar (view only; changes need the computer). It also stops the iPhone's SSL warnings.
+
+- The first time, Tailscale asks you to allow **HTTPS certificates** for your account. Daybook shows the link: click **Enable** there, then press the button again.
+  This puts your computer's Tailscale name in public certificate logs (only the name).
+- It runs `tailscale serve`, which stays on after restarts. Turn it off in the same place.
+- Nothing is opened to the internet. Only your Tailscale devices can reach it, and the passcode is still required.
+- Afterwards, delete the old Home Screen icon and add Daybook again from the new https address (sign in once more).
+
 **Phone can't connect?**
 - Make sure the phone is on the same Wi-Fi, not mobile data.
 - In Windows: **Settings → Network & internet → Wi-Fi → (your network)** and set it to **Private network**.
@@ -115,6 +130,27 @@ Click **✨ Plan** next to a test, assignment or project in the **Tracker**, in 
 Your notes and files are saved on the item, so **Re-plan** later (after you add more context, or when things change) uses them again.
 Sessions show up on **Today → Your plan for today** (with "now" and "in 45 min" labels) and in the **week view** as dashed blocks,
 and they're included in your morning briefing. A plan costs well under 1¢ with Claude Haiku 5.5, and a few cents with Opus 5.5.
+
+### 💬 Ask Daybook
+
+Tap **💬 Ask** at the top (computer or phone) and ask about your schedule in plain words: *"What's due this week?"*,
+*"When's my next exam?"*, *"What should I work on tonight?"*. It can also make changes, like *"I'm sick today, push my work
+sessions to tomorrow"* or *"Mark HW 5 done"*. Changes are listed with checkboxes, and **nothing changes until you press
+Make changes**. It won't move Canvas due dates or repeating classes. Pick its model in Settings → AI (Haiku for questions,
+Sonnet if you often ask it to rearrange your week).
+
+### 📤 Share from iPhone
+
+Add **Daybook** to your iPhone's Share button so screenshots, photos, PDFs and text go straight to Daybook.
+
+1. **Settings → 📤 Share from iPhone → Set up iPhone Share** (needs Phone access and AI on).
+2. With Tailscale on, scan the code with your iPhone. The page that opens has your private link and step-by-step instructions
+   for a 6-step Shortcut (Shortcuts app → + → *Show in Share Sheet* → **Get Contents of URL**: POST, Request Body *File* =
+   *Shortcut Input* → **Show Notification**).
+3. Share something → **Daybook**. A few seconds later a notification shows what it found. Open Daybook → **+ Add** (it has a badge) to review and save.
+
+Nothing is added without your review. iPhone photos (HEIC) are converted automatically. Share one item at a time. Your computer
+must be on with Daybook running. If the link ever leaks, use **Switch to a new link** and paste the new one into the shortcut.
 
 ## 7. Phone notifications (ntfy)
 

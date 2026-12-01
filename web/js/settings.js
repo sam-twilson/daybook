@@ -28,6 +28,7 @@ const TASKS = [
   ['model_extract', 'Reading (+ Add: screenshots, emails, files, text)', '— Haiku is usually fine; Sonnet for messy screenshots'],
   ['model_digest', 'Morning briefing', '— runs daily, so cheap adds up least'],
   ['model_plan', 'Plan it (work plans)', '— the hardest task; Sonnet or Opus plan best'],
+  ['model_ask', 'Ask Daybook (chat)', '— Haiku handles questions; Sonnet is better at rearranging your week'],
 ];
 
 export function renderSettings() {
@@ -87,6 +88,12 @@ export function renderSettings() {
           : `<p>${s.cal_feed_on ? 'On ✓ — your iPhone Calendar has your Daybook and its alerts.' : 'Off.'}</p><p class="muted small">Set this up on your computer.</p>`}</div>
       </div>
 
+      <div class="card" id="share-card">
+        <h2>📤 Share from iPhone</h2>
+        <div class="share-body">${s.is_local ? '<div class="loading"><span class="spinner"></span> Loading…</div>'
+          : `<p>${s.share_on ? 'On ✓ — use Share → Daybook on screenshots, photos, PDFs and text.' : 'Off.'}</p><p class="muted small">Set this up on your computer.</p>`}</div>
+      </div>
+
       ${canvasCard(s)}
 
       ${s.is_local ? `<div class="card" id="system-card">
@@ -115,6 +122,7 @@ export function renderSettings() {
               ${MODELS.map(([v]) => `<option value="${v}" ${s[k] === v ? 'selected' : ''}>${SHORT[v]}</option>`).join('')}
             </select></label>`).join('')}
         </div>
+        <div class="sys-block usage-block"><b class="small">💵 AI spending</b><div class="usage-body muted small">Loading…</div></div>
         <label class="check"><input type="checkbox" name="auto_briefing" ${s.auto_briefing ? 'checked' : ''}> Write my briefing automatically when I open the app each day (under 1¢/day with Haiku, about 1–3¢ with Opus)</label>
         <div class="btn-row">
           <button class="btn btn-primary" type="submit">Save</button>
@@ -144,7 +152,117 @@ export function renderSettings() {
         <input type="file" hidden data-file="restore" accept=".json,application/json">
       </div>
     </div>`;
-  if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); loadFeed(); }
+  if (s.is_local) { loadPhone(); loadSystem(); loadNotify(); loadFeed(); loadShare(); }
+  loadUsage();
+}
+
+// ------------------------------------------------------------------ AI spending (estimate)
+
+const usd = (n) => (n >= 1 ? `$${n.toFixed(2)}` : n >= 0.01 ? `${(n * 100).toFixed(1)}¢` : n > 0 ? '<0.1¢' : '$0');
+
+async function loadUsage() {
+  const body = root.querySelector('.usage-body');
+  if (!body) return;
+  try {
+    const u = await api('/api/ai-usage');
+    const m = u.this_month;
+    const monthName = (k) => new Date(k + '-15T12:00').toLocaleDateString(undefined, { month: 'long' });
+    body.classList.remove('muted');
+    body.innerHTML = `
+      <p><b>${usd(m.cost)}</b> so far in ${monthName(m.month)} (${m.calls} request${m.calls === 1 ? '' : 's'})${m.cost ? ` · on pace for about <b>${usd(m.projected)}</b>` : ''}.
+        Last month: ${usd(u.last_month.cost)}.</p>
+      ${m.tasks.length ? `<table class="usage-table">${m.tasks.map((r) => `
+        <tr><td>${esc(r.label)}</td><td>${r.calls}×</td><td>${usd(r.cost)}</td>
+        <td class="muted">${Object.keys(r.models).map((k) => esc(SHORT[k]?.split(' —')[0] || k)).join(', ')}</td></tr>`).join('')}</table>` : ''}
+      <p class="muted tiny">An estimate from Daybook's own count. Your real bill is at console.anthropic.com → Usage (you can set a monthly limit there).</p>`;
+  } catch (err) { body.textContent = err.message; }
+}
+
+// ------------------------------------------------------------------ Share from iPhone (Shortcut)
+
+let share = null;
+
+async function loadShare() {
+  try {
+    share = await api('/api/share');
+    drawShare();
+  } catch (err) {
+    const body = root.querySelector('.share-body');
+    if (body) body.innerHTML = `<p class="error-text">${esc(err.message)}</p>`;
+  }
+}
+
+function drawShare() {
+  const body = root.querySelector('.share-body');
+  if (!body || !share) return;
+  const sh = share;
+  root.querySelector('#share-card h2').innerHTML = `📤 Share from iPhone ${sh.enabled ? '<span class="pill pill-live">On</span>' : '<span class="pill">Off</span>'}`;
+  const about = `
+    <details class="more-help"><summary>How this works</summary>
+      <ul>
+        <li>You make a small Shortcut on your iPhone (Daybook shows you exactly how). It adds <b>Daybook</b> to the Share button.</li>
+        <li>Share a screenshot, photo (handouts, whiteboards), PDF or text. Your iPhone sends it to your computer through Tailscale, Claude reads it, and a few seconds later you see what it found.</li>
+        <li>Nothing is added straight away: it waits in <b>+ Add</b> for you to review, edit and save. Each share costs about the same as reading it in + Add (around a tenth of a cent with Haiku).</li>
+        <li>Your computer must be on with Daybook running. The link is secret: anyone with it could send things into your review list (but not see your data). You can switch to a new link any time.</li>
+      </ul>
+    </details>`;
+  if (!sh.enabled) {
+    const blocker = !sh.phone_access ? 'Turn on <b>Phone access</b> above first.' : !sh.ai_ready ? 'This needs AI: add your API key below first.' : '';
+    body.innerHTML = `
+      <p>Add <b>Daybook</b> to your iPhone's Share button. Share a screenshot, photo, PDF or text, and it's read and waiting for you in + Add.</p>
+      ${about}
+      ${blocker ? `<p class="hint">${blocker}</p>` : ''}
+      <button class="btn btn-primary" data-a="share-on" ${blocker ? 'disabled' : ''}>Set up iPhone Share</button>`;
+    return;
+  }
+  const links = sh.links.length ? sh.links.map((l, i) => `
+      <div class="addr ${i ? 'addr-alt' : ''}">
+        ${l.qr ? `<div class="qr">${l.qr}</div>` : ''}
+        <div><div class="small muted">${esc(l.label)}${!i ? ' — <b>use this one</b>' : ''}</div>
+          <div class="addr-url">${esc(l.page)}</div></div>
+      </div>`).join('')
+    : `<p class="error-text">Phone access is off, so your iPhone can't reach Daybook. Turn it on above.</p>`;
+  body.innerHTML = `
+    <ol class="steps">
+      <li>On your iPhone (with Tailscale on), scan the code with the camera and open the page.</li>
+      <li>Follow the steps on that page to make the <b>Daybook</b> shortcut (one time, about 2 minutes).</li>
+      <li>Try it: screenshot something with a date → Share → <b>Daybook</b>. Then review it in <b>+ Add</b>.</li>
+    </ol>
+    <div class="addrs">${links}</div>
+    ${sh.photo_support ? '' : '<p class="hint">To read iPhone photos (HEIC), close Daybook and run start.bat once so it can install the photo reader.</p>'}
+    ${about}
+    <div class="btn-row">
+      <button class="btn btn-sm btn-ghost" data-a="share-newlink">Switch to a new link</button>
+      <button class="btn btn-sm btn-danger-ghost" data-a="share-off">Turn off</button>
+    </div>`;
+}
+
+async function setShare(patch, msg) {
+  try {
+    share = await api('/api/share', { method: 'POST', body: patch });
+    if (msg) toast(msg, 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  drawShare();
+}
+
+// ------------------------------------------------------------------ secure (https) address through Tailscale
+
+let secureApproval = null;
+
+async function setSecure(enabled, btn) {
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Working…'; }
+  try {
+    const r = await api('/api/secure-address', { method: 'POST', body: { enabled } });
+    if (r.approve_url) {
+      secureApproval = r.approve_url;
+      toast('Tailscale needs your OK once. See Phone access.', 'info', 7000);
+    } else {
+      secureApproval = null;
+      toast(enabled ? 'Secure address is on 🔒' : 'Secure address is off', 'success');
+    }
+  } catch (err) { toast(err.message, 'error', 8000); }
+  await loadPhone();
+  loadFeed(); loadShare();
 }
 
 // ------------------------------------------------------------------ iPhone calendar subscription (alerts with the computer off)
@@ -195,7 +313,7 @@ function drawFeed() {
   const links = f.links.length ? f.links.map((l, i) => `
       <div class="addr ${i ? 'addr-alt' : ''}">
         ${l.qr && !i ? `<div class="qr">${l.qr}</div>` : ''}
-        <div><div class="small muted">${esc(l.label)}${!i && l.ip.startsWith('100.') ? ' — <b>use this one</b>' : ''}</div>
+        <div><div class="small muted">${esc(l.label)}${!i ? ' — <b>use this one</b>' : ''}</div>
           <div class="addr-url">${esc(l.page)}</div></div>
       </div>`).join('')
     : `<p class="error-text">${f.reachable ? "Couldn't find this computer's network address." : 'Phone access is off, so your iPhone can\'t reach the calendar. Turn Phone access on above.'}</p>`;
@@ -504,9 +622,32 @@ function drawPhone(switching = false) {
         </div>
       </div>`).join('')
     : '<p class="error-text">Couldn\'t find this computer\'s network address. Is it connected to Wi-Fi?</p>';
+  const ts = p.tailscale || {};
+  const secure = !ts.installed ? '' : ts.url ? `
+    <div class="sys-block">
+      <b>🔒 Secure address is on</b>
+      <p class="small">Use <b>${esc(ts.url)}</b> (the top code below) on your iPhone. Because it's https, your phone keeps a saved copy of Daybook,
+        so it still opens and shows your schedule when this computer is off (view only). If your Home Screen icon uses an older
+        <code>http://</code> address, delete it and add Daybook to the Home Screen again from this one. You'll need to sign in once more.</p>
+      <button class="btn btn-sm btn-ghost" data-a="secure-off">Turn off secure address</button>
+    </div>` : `
+    <div class="sys-block">
+      <b>🔒 Recommended: turn on the secure address</b>
+      <p class="small">Gives Daybook a private https address on your Tailscale (<code>https://${esc(ts.dns || 'your-computer')}</code>). With it, Daybook on your
+        phone <b>opens even when this computer is off</b> (a saved copy, view only), and your iPhone stops warning about SSL.
+        Only your own Tailscale devices can reach it, and you still need your passcode.</p>
+      <details class="more-help"><summary>What this changes</summary><ul>
+        <li>It runs <code>tailscale serve</code>, which tells the Tailscale app on this computer to pass https requests for this address to Daybook. It stays on after restarts. Turn it off here any time.</li>
+        <li>The first time, Tailscale asks you to allow "HTTPS certificates" for your account (one click on their website). This puts your computer's Tailscale name in public certificate records (just the name, nothing else).</li>
+        <li>Nothing is opened to the internet. Only devices signed in to your Tailscale can connect.</li>
+      </ul></details>
+      ${secureApproval ? `<div class="notice">Tailscale needs your OK once: <a href="${esc(secureApproval)}" target="_blank" rel="noopener">open this Tailscale page</a>, click <b>Enable</b>, then press the button below again.</div>` : ''}
+      <button class="btn btn-sm btn-primary" data-a="secure-on">${secureApproval ? 'I enabled it, try again' : 'Turn on secure address'}</button>
+    </div>`;
   body.innerHTML = `
+    ${secure}
     <ol class="steps">
-      <li>Connect your phone to the <b>same Wi-Fi</b> as this computer.</li>
+      <li>Connect your phone to the <b>same Wi-Fi</b> as this computer (or turn on Tailscale on your phone).</li>
       <li>Point your phone's camera at the code (or type the address into Safari or Chrome).</li>
       <li>Enter your passcode.</li>
       <li>Put it on your home screen. iPhone: Share → <b>Add to Home Screen</b>. Android: ⋮ menu → <b>Add to Home screen</b>.</li>
@@ -728,6 +869,21 @@ async function onClick(e) {
         await api('/api/quit', { method: 'POST', body: {} });
         showStopped('Daybook is stopped');
       }
+    }
+    if (a === 'share-on') await setShare({ enabled: true }, 'Share link ready. Scan the code with your iPhone.');
+    if (a === 'share-off') {
+      if (await confirmDialog('Turn off iPhone Share? The Daybook shortcut on your phone will stop working (you can delete it in the Shortcuts app).', 'Turn off')) {
+        await setShare({ enabled: false }, 'iPhone Share turned off');
+      }
+    }
+    if (a === 'share-newlink') {
+      if (await confirmDialog('Make a new link? The old one stops working. Open the new page on your iPhone and paste the new link into the Daybook shortcut.', 'New link')) {
+        await setShare({ new_link: true }, 'New link ready. Update it in your shortcut.');
+      }
+    }
+    if (a === 'secure-on') await setSecure(true, e.target.closest('button'));
+    if (a === 'secure-off') {
+      if (await confirmDialog('Turn off the secure address? Phones using the https address will stop connecting until you turn it back on.', 'Turn off')) await setSecure(false);
     }
     if (a === 'feed-on') await setFeed({ enabled: true }, 'Calendar link ready. Scan the code with your iPhone.');
     if (a === 'feed-off') {

@@ -17,7 +17,7 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
-".venv\Scripts\python.exe" -c "import anthropic, tzdata, qrcode" 2>nul || (
+".venv\Scripts\python.exe" -c "import anthropic, tzdata, qrcode, PIL, pillow_heif" 2>nul || (
   echo Installing the libraries Daybook needs - this only happens once...
   ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
 )

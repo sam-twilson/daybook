@@ -30,7 +30,11 @@ export const DEFAULT_BRING = {
 export const state = {
   items: [],
   settings: {},
+  offline: null,   // null when connected; otherwise when the saved copy was made (Date)
+  inbox: [],       // things shared from the iPhone, waiting for review
 };
+
+export const onThisComputer = () => ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 
 const listeners = new Set();
 export const onChange = (fn) => listeners.add(fn);
@@ -38,7 +42,10 @@ export const emit = (what = 'items') => listeners.forEach((fn) => fn(what));
 
 // ---------------------------------------------------------------- API
 
+const OFFLINE_MSG = "You're offline (your computer is off or can't be reached), so this is a saved copy. Changes need your computer on with Daybook running.";
+
 export async function api(path, { method = 'GET', body } = {}) {
+  if (state.offline && method !== 'GET' && path !== '/api/digest') throw new Error(OFFLINE_MSG);
   let res;
   try {
     res = await fetch(path, {
@@ -47,9 +54,20 @@ export async function api(path, { method = 'GET', body } = {}) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new Error("Can't reach the Daybook server. Is the start.bat window still open?");
+    throw new Error(onThisComputer()
+      ? "Can't reach the Daybook server. Is the start.bat window still open?"
+      : "Can't reach Daybook. Your computer may be off or asleep, or Tailscale is disconnected.");
   }
-  if (res.status === 401 && !['localhost', '127.0.0.1'].includes(location.hostname)) {
+  const savedCopy = res.headers.get('X-Daybook-Offline') === '1';
+  if (savedCopy && !state.offline) {
+    const at = new Date(res.headers.get('X-Daybook-Saved') || '');
+    state.offline = isNaN(at) ? new Date(0) : at;
+    emit('offline');
+  } else if (!savedCopy && state.offline && (path === '/api/items' || path === '/api/settings')) {
+    state.offline = null;
+    emit('offline');
+  }
+  if (res.status === 401 && !onThisComputer()) {
     location.href = '/login';
     throw new Error('Please sign in again.');
   }
