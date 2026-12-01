@@ -31,6 +31,7 @@ export function openEditor(item, opts = {}) {
       </div>
 
       ${it.source === 'canvas' ? '<div class="notice">🎓 From Canvas. If the due date or title changes in Canvas, Daybook updates it. Your checkmarks, steps and bring-list stay.</div>' : ''}
+      ${it.source === 'calendar' ? `<div class="notice">📆 From your ${esc(it.category || 'other')} calendar. Changes there show up here within an hour (and would replace edits to the time or title made here). Your checkmarks, steps and bring-list stay.</div>` : ''}
       <label class="field full"><span>Title</span>
         <input name="title" required value="${esc(it.title)}" placeholder="e.g. Chem 210 midterm"></label>
 

@@ -74,6 +74,20 @@ After that:
 - Treat the feed link like a password: anyone who has it can see your Canvas calendar.
 - Tip: click **✨ Plan** next to any Canvas assignment, test or project to get a work plan for it (see section 6).
 
+### 📆 Other calendars (Outlook, Google, work schedules)
+
+In **Settings → Other calendars**, paste a calendar's private ICS link and click **Connect calendar**. Daybook checks it every hour
+and keeps the past 2 weeks and next 6 months in sync (repeating meetings, moved or cancelled ones included). The events count as
+busy time for **Plan it** and **Ask**. Something you already added yourself at the same date and time isn't added twice.
+
+- **Outlook (Mizzou):** outlook.office.com → ⚙️ Settings → Calendar → Shared calendars → **Publish a calendar** → Calendar,
+  *Can view all details* → Publish → copy the **ICS** link.
+- **Google:** calendar.google.com → ⚙️ Settings → your calendar → Integrate calendar → **Secret address in iCal format**.
+- **Reminders** for these events are off by default (Outlook already reminds you). Tick *Remind me about these too* to get
+  ntfy reminders and put them on your iPhone Daybook calendar.
+- It's read-only: change events in Outlook/Google. Removing a calendar takes its events out of Daybook.
+- Treat the link like a password. It's stored only in `data/settings.json`.
+
 ## 5. Use it on your phone
 
 Your computer runs Daybook, and your phone opens it in its web browser. Your computer has to be **on, awake, and running `start.bat`**.

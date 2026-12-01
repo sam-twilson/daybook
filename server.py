@@ -64,6 +64,13 @@ except ImportError:
     pillow_heif = None
 
 try:
+    import icalendar  # other calendars (Outlook, Google): time zones, repeats and their exceptions
+    import recurring_ical_events
+except ImportError:
+    icalendar = None
+    recurring_ical_events = None
+
+try:
     from zoneinfo import ZoneInfo
 except ImportError:
     ZoneInfo = None
@@ -125,6 +132,7 @@ DEFAULT_SETTINGS = {
     "cal_sessions_on": True,
     "cal_daybefore_on": True,
     "cal_replaces_ntfy": False,
+    "calendars": [],  # other calendar links: [{id, name, url, remind, last_sync, last_result}]
 }
 
 LOCK = threading.Lock()
@@ -191,6 +199,7 @@ def public_settings():
         s.pop(k, None)
     s["cal_feed_on"] = bool(s.pop("cal_feed_token", ""))
     s["share_on"] = bool(s.pop("share_token", ""))
+    s["calendars"] = [calendar_public(c) for c in s.get("calendars") or []]
     feed = s.pop("canvas_feed_url", "") or ""
     s["canvas_connected"] = bool(feed)
     s["canvas_feed_hint"] = urlparse(feed).netloc if feed else ""
@@ -1644,6 +1653,202 @@ def canvas_sync():
     return {"added": added, "updated": updated, "removed": removed, "in_feed": len(events)}
 
 
+# --------------------------------------------------------------------------- other calendars (Outlook, Google, ...)
+# A private "ICS" link to another calendar. Daybook checks it every hour and keeps the next few months in sync,
+# so meetings and appointments show up and count as busy time when Plan it / Ask schedule your work.
+
+CAL_PAST_DAYS = 14
+CAL_AHEAD_DAYS = 180
+CAL_SYNC_MINUTES = 60
+CAL_LOCK = threading.Lock()
+JOIN_RE = re.compile(r"https://(?:teams\.microsoft\.com/l/meetup-join|[\w.-]*zoom\.us/j|meet\.google\.com|[\w.-]*webex\.com)/[^\s<>\"')\]]+")
+
+
+def check_calendar_url(url):
+    url = (url or "").strip()
+    if url.lower().startswith("webcal://"):
+        url = "https://" + url[len("webcal://"):]
+    u = urlparse(url)
+    if u.scheme != "https" or not u.netloc:
+        raise ValueError("Paste the full calendar link (it starts with https:// or webcal://).")
+    return url
+
+
+def calendar_public(c):
+    """What the app may see about a calendar (never the secret link itself)."""
+    return {k: c.get(k) for k in ("id", "name", "remind", "last_sync", "last_result", "last_error")} | {
+        "host": urlparse(c.get("url") or "").netloc}
+
+
+def _cal_of(it, s=None):
+    ext = str(it.get("ext_id", ""))
+    if not ext.startswith("cal:"):
+        return None
+    cid = ext.split(":")[1]
+    return next((c for c in (s or get_settings()).get("calendars") or [] if c.get("id") == cid), None)
+
+
+def quiet_item(it, s=None):
+    """Items from another calendar whose reminders you turned off (that calendar's own app already reminds you)."""
+    c = _cal_of(it, s)
+    return bool(c) and not c.get("remind")
+
+
+def _occurrence_item(ev, cal):
+    start = ev.get("DTSTART").dt
+    end = ev.get("DTEND").dt if ev.get("DTEND") else None
+    if end is None and ev.get("DURATION"):
+        end = start + ev.get("DURATION").dt
+    timed = isinstance(start, datetime)
+    title = str(ev.get("SUMMARY") or "").strip() or "Busy"
+    item = {"title": title[:300], "location": str(ev.get("LOCATION") or "").strip()[:300],
+            "category": cal.get("name") or "Calendar", "source": "calendar",
+            "type": guess_type(title, "event")}
+    if item["type"] == "class" and "class" not in title.lower():
+        item["type"] = "event"
+    if timed:
+        start = start.astimezone() if start.tzinfo else start
+        item.update(date=start.date().isoformat(), start_time=start.strftime("%H:%M"), all_day=False)
+        if isinstance(end, datetime):
+            end = end.astimezone() if end.tzinfo else end
+            if end.date() > start.date():
+                item["end_date"] = end.date().isoformat()
+            item["end_time"] = end.strftime("%H:%M") if end > start else ""
+        key = start.isoformat(timespec="minutes")
+    else:
+        item.update(date=start.isoformat(), start_time="", all_day=True)
+        if end and isinstance(end, date) and (end - start).days > 1:
+            item["end_date"] = (end - timedelta(days=1)).isoformat()
+        key = start.isoformat()
+    desc = str(ev.get("DESCRIPTION") or "")
+    if "<" in desc and ">" in desc:
+        desc = strip_html(desc)
+    desc = re.sub(r"_{8,}|-{8,}", "", desc).strip()
+    join = JOIN_RE.search(desc + " " + item["location"] + " " + str(ev.get("URL") or ""))
+    if join:
+        desc = f"Join: {join.group(0)}\n\n{desc}"
+    item["description"] = desc[:1500].strip()
+    item["ext_id"] = f"cal:{cal['id']}:{hashlib.sha1((str(ev.get('UID')) + key).encode()).hexdigest()[:20]}"
+    return item
+
+
+def calendar_events(raw, cal):
+    if icalendar is None:
+        raise ValueError("Daybook needs to install its calendar reader: close Daybook and run start.bat once.")
+    try:
+        parsed = icalendar.Calendar.from_ical(raw)
+    except Exception:
+        raise ValueError("That link didn't return a readable calendar.")
+    first = date.today() - timedelta(days=CAL_PAST_DAYS)
+    occ = recurring_ical_events.of(parsed).between(first, date.today() + timedelta(days=CAL_AHEAD_DAYS))
+    out = []
+    for ev in occ:
+        title = str(ev.get("SUMMARY") or "")
+        if str(ev.get("STATUS") or "").upper() == "CANCELLED" or re.match(r"(?i)^(canceled|cancelled):", title):
+            continue
+        try:
+            out.append(_occurrence_item(ev, cal))
+        except Exception:
+            continue
+    return out
+
+
+def calendar_sync(cal_id):
+    s = get_settings()
+    cal = next((c for c in s.get("calendars") or [] if c.get("id") == cal_id), None)
+    if not cal:
+        raise ValueError("That calendar isn't connected.")
+    with CAL_LOCK:
+        req = urllib.request.Request(cal["url"], headers={"User-Agent": "Daybook/1.0 (personal planner)"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read(30 * 1024 * 1024)
+        except urllib.error.HTTPError as e:
+            raise ValueError(f"The calendar returned an error ({e.code}). The link may have been turned off or changed.")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ValueError("Couldn't reach that calendar. Check your internet connection.")
+        if b"BEGIN:VCALENDAR" not in raw[:5000].upper():
+            raise ValueError("That link didn't return a calendar. Copy the ICS link again.")
+        events = calendar_events(raw, cal)
+        today = date.today().isoformat()
+        prefix = f"cal:{cal_id}:"
+        added = updated = removed = dupes = 0
+        with LOCK:
+            items = load("items", [])
+            feed_ids = {e["ext_id"] for e in events}
+            keep = []
+            for it in items:
+                ext = str(it.get("ext_id", ""))
+                if ext.startswith(prefix) and ext not in feed_ids and (it.get("end_date") or it["date"]) >= today \
+                        and not it.get("subtasks"):
+                    removed += 1  # cancelled, moved or deleted in the other calendar
+                    continue
+                keep.append(it)
+            items = keep
+            index = {it.get("ext_id"): i for i, it in enumerate(items) if it.get("ext_id")}
+            # Something you already added yourself at the same date and time? Don't add it twice.
+            mine = {(it["date"], it.get("start_time")) for it in items
+                    if it.get("start_time") and not str(it.get("ext_id", "")).startswith(prefix)}
+            for ev in events:
+                fp = hashlib.sha256(json.dumps({k: ev.get(k) for k in CANVAS_FIELDS + ("type",)}, sort_keys=True).encode()).hexdigest()[:16]
+                ev["ext_hash"] = fp
+                i = index.get(ev["ext_id"])
+                if i is None:
+                    if ev.get("start_time") and (ev["date"], ev["start_time"]) in mine:
+                        dupes += 1
+                        continue
+                    if (ev.get("end_date") or ev["date"]) < today:
+                        ev["done"] = True
+                    ev["ext_type"] = ev["type"]
+                    items.append(clean_item(ev))
+                    index[ev["ext_id"]] = len(items) - 1
+                    added += 1
+                elif items[i].get("ext_hash") != fp:
+                    cur = items[i]
+                    patch = {k: ev.get(k, "") for k in CANVAS_FIELDS}
+                    patch["ext_hash"] = fp
+                    if cur.get("type") == cur.get("ext_type", cur.get("type")):
+                        patch.update(type=ev["type"], ext_type=ev["type"])
+                    items[i] = clean_item(patch, cur)
+                    updated += 1
+            save("items", items)
+            s = get_settings()
+            for c in s.get("calendars") or []:
+                if c.get("id") == cal_id:
+                    c["last_sync"] = datetime.now().isoformat(timespec="minutes")
+                    parts = [f"{len(events)} events", f"{added} new", f"{updated} updated"]
+                    if removed:
+                        parts.append(f"{removed} removed")
+                    if dupes:
+                        parts.append(f"{dupes} skipped (you already had them)")
+                    c["last_result"] = ", ".join(parts)
+                    c["last_error"] = ""
+            save("settings", s)
+    return {"added": added, "updated": updated, "removed": removed, "duplicates": dupes, "in_feed": len(events)}
+
+
+def calendars_due():
+    """Sync any calendar that hasn't been checked for an hour (runs from the background loop)."""
+    for c in get_settings().get("calendars") or []:
+        last = c.get("last_sync")
+        try:
+            stale = not last or datetime.now() - datetime.fromisoformat(last) >= timedelta(minutes=CAL_SYNC_MINUTES)
+        except ValueError:
+            stale = True
+        if not stale:
+            continue
+        try:
+            calendar_sync(c["id"])
+        except Exception as e:
+            with LOCK:
+                s = get_settings()
+                for x in s.get("calendars") or []:
+                    if x.get("id") == c["id"]:
+                        x["last_error"] = str(e)[:300]
+                        x["last_sync"] = datetime.now().isoformat(timespec="minutes")  # try again in an hour
+                save("settings", s)
+
+
 # --------------------------------------------------------------------------- this computer: auto-start, backups
 
 def cloud_folder():
@@ -1771,6 +1976,10 @@ def scheduler_loop():
                     canvas_sync()
             except Exception as e:
                 sys.stderr.write(f"[canvas] sync failed: {e}\n")
+            try:
+                calendars_due()
+            except Exception as e:
+                sys.stderr.write(f"[calendars] sync failed: {e}\n")
         for job in EXTRA_JOBS:
             try:
                 job()
@@ -1962,7 +2171,7 @@ def notify_tick(now=None, send=None):
     feed = load("calfeed_state", {}) if s.get("cal_replaces_ntfy") else {}
     if s.get("notify_soon_on"):
         for it in occ:
-            if not it.get("start_time"):
+            if not it.get("start_time") or quiet_item(it, s):
                 continue
             left = _mins(it["start_time"]) - now_m
             key = f"soon:{it['id']}:{day}"
@@ -2224,7 +2433,7 @@ def build_feed(items, s=None, now=None):
         lines.append("END:VEVENT")
 
     for it in items:
-        if it.get("done") or not it.get("date"):
+        if it.get("done") or not it.get("date") or quiet_item(it, s):
             continue
         typ = it.get("type") or "other"
         st, et = _clean_time(it.get("start_time")), _clean_time(it.get("end_time"))
@@ -2865,6 +3074,60 @@ class Handler(SimpleHTTPRequestHandler):
                         s["cal_" + k] = bool(body[k])
                 save("settings", s)
             return feed_status()
+
+        # ---- other calendars
+        if path == "/api/calendars" and method == "POST":
+            self._local_only()
+            url = check_calendar_url(body.get("url"))
+            name = str(body.get("name") or "").strip()[:60] or "Outlook"
+            with LOCK:
+                s = get_settings()
+                if any(c.get("url") == url for c in s.get("calendars") or []):
+                    raise ValueError("That calendar is already connected.")
+                cal = {"id": uuid.uuid4().hex[:8], "name": name, "url": url, "remind": False,
+                       "last_sync": "", "last_result": "", "last_error": ""}
+                s["calendars"] = (s.get("calendars") or []) + [cal]
+                save("settings", s)
+            try:
+                result = calendar_sync(cal["id"])
+            except Exception:
+                with LOCK:  # didn't work: don't keep a broken link
+                    s = get_settings()
+                    s["calendars"] = [c for c in s.get("calendars") or [] if c.get("id") != cal["id"]]
+                    save("settings", s)
+                raise
+            return {"result": result, "calendars": [calendar_public(c) for c in get_settings()["calendars"]]}
+        m = re.fullmatch(r"/api/calendars/([0-9a-f]{8})", path)
+        if m and method == "POST":
+            cid = m.group(1)
+            result = None
+            if body.get("remove"):
+                self._local_only()
+                removed = 0
+                with LOCK:
+                    s = get_settings()
+                    s["calendars"] = [c for c in s.get("calendars") or [] if c.get("id") != cid]
+                    save("settings", s)
+                    items = load("items", [])
+                    keep = [it for it in items if not (str(it.get("ext_id", "")).startswith(f"cal:{cid}:") and not it.get("subtasks"))]
+                    removed = len(items) - len(keep)
+                    save("items", keep)
+                result = {"removed": removed}
+            else:
+                if "name" in body or "remind" in body:
+                    with LOCK:
+                        s = get_settings()
+                        for c in s.get("calendars") or []:
+                            if c.get("id") == cid:
+                                if "name" in body and str(body["name"]).strip():
+                                    c["name"] = str(body["name"]).strip()[:60]
+                                    c["last_sync"] = ""  # re-label its events on the next sync
+                                if "remind" in body:
+                                    c["remind"] = bool(body["remind"])
+                        save("settings", s)
+                if body.get("sync") or "name" in body:
+                    result = calendar_sync(cid)
+            return {"result": result, "calendars": [calendar_public(c) for c in get_settings().get("calendars") or []]}
 
         # ---- Canvas
         if path == "/api/canvas" and method == "POST":

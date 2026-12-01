@@ -3,3 +3,4 @@ tzdata
 qrcode>=7
 Pillow>=10
 pillow-heif>=0.18
+recurring-ical-events>=3

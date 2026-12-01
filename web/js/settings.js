@@ -96,6 +96,8 @@ export function renderSettings() {
 
       ${canvasCard(s)}
 
+      ${calendarsCard(s)}
+
       ${s.is_local ? `<div class="card" id="system-card">
         <h2>💻 This computer</h2>
         <div class="system-body"><div class="loading"><span class="spinner"></span> Loading…</div></div>
@@ -564,6 +566,70 @@ function canvasCard(s) {
   </form>`;
 }
 
+// ------------------------------------------------------------------ other calendars (Outlook, Google, ...)
+
+function calendarsCard(s) {
+  const cals = s.calendars || [];
+  const when = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : 'never');
+  const list = cals.map((c) => `
+    <div class="sys-block" data-cal="${esc(c.id)}">
+      <div class="row tight" style="justify-content:space-between;align-items:center">
+        <b>📆 ${esc(c.name)}</b> <span class="muted small">${esc(c.host)}</span>
+      </div>
+      <p class="muted small">Last sync: ${esc(when(c.last_sync))}${c.last_result ? ` — ${esc(c.last_result)}` : ''}</p>
+      ${c.last_error ? `<p class="error-text small">⚠️ ${esc(c.last_error)}</p>` : ''}
+      ${s.is_local ? `
+      <label class="check"><input type="checkbox" data-calremind="${esc(c.id)}" ${c.remind ? 'checked' : ''}>
+        Remind me about these too (ntfy and iPhone calendar alerts)
+        <span class="muted small">— leave off if ${esc(c.name)} already reminds you on your phone</span></label>` : ''}
+      <div class="btn-row">
+        <button class="btn btn-sm" data-a="cal-sync">↻ Sync now</button>
+        ${s.is_local ? '<button class="btn btn-sm btn-ghost" data-a="cal-rename">Rename</button><button class="btn btn-sm btn-danger-ghost" data-a="cal-remove">Remove</button>' : ''}
+      </div>
+    </div>`).join('');
+  const help = `
+    <details class="more-help"><summary>How to get the link from Outlook (Mizzou email)</summary>
+      <ol>
+        <li>Go to <a href="https://outlook.office.com/calendar" target="_blank" rel="noopener">outlook.office.com</a> and sign in.</li>
+        <li>⚙️ Settings → <b>Calendar</b> → <b>Shared calendars</b> → <b>Publish a calendar</b>.</li>
+        <li>Choose <b>Calendar</b> and <b>Can view all details</b>, click <b>Publish</b>, and copy the <b>ICS</b> link.</li>
+      </ol>
+    </details>
+    <details class="more-help"><summary>Google Calendar, work schedules and others</summary>
+      <ul>
+        <li><b>Google:</b> calendar.google.com → ⚙️ Settings → click the calendar on the left → <b>Integrate calendar</b> → copy <b>Secret address in iCal format</b>.</li>
+        <li><b>Apple iCloud:</b> Calendar app → right-click the calendar → <b>Share</b> → <b>Public calendar</b> → copy the link.</li>
+        <li>Anything else that offers an "ICS", "iCal" or "subscribe" link works too (work schedules, sports teams, campus events).</li>
+      </ul>
+    </details>`;
+  return `<div class="card" id="cals-card">
+    <h2>📆 Other calendars ${cals.length ? `<span class="pill pill-live">${cals.length} connected</span>` : ''}</h2>
+    <p>Bring in Outlook, Google or any calendar with an ICS link. Daybook checks it every hour, keeps the next 6 months in sync,
+      and counts those events as busy time when <b>Plan it</b> and <b>Ask</b> schedule your work. It's read-only: changes are made in that calendar.</p>
+    ${list}
+    ${s.is_local ? `
+    <form data-form="calendar" class="stack">
+      <div class="row">
+        <label class="field" style="max-width:10rem"><span>Name</span><input name="name" placeholder="Outlook" maxlength="60"></label>
+        <label class="field grow"><span>Calendar link (ICS)</span><input name="url" autocomplete="off" placeholder="https://outlook.office365.com/owa/calendar/…/calendar.ics"></label>
+      </div>
+      <button class="btn btn-primary" type="submit">Connect calendar</button>
+    </form>
+    <p class="hint">Treat the link like a password: anyone with it can see that calendar. It's stored only on this computer.</p>
+    ${help}` : '<p class="muted small">Connect calendars from Settings on your computer.</p>'}
+  </div>`;
+}
+
+async function calendarAction(id, body, okMsg) {
+  try {
+    const r = await api(`/api/calendars/${id}`, { method: 'POST', body });
+    await loadAll(); emit(); emit('settings');
+    const x = r.result;
+    if (okMsg) toast(typeof okMsg === 'function' ? okMsg(x) : okMsg, 'success');
+  } catch (err) { toast(err.message, 'error', 7000); }
+  renderSettings();
+}
+
 async function canvasSync(btn) {
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Syncing…'; }
   try {
@@ -725,6 +791,18 @@ async function onSubmit(e) {
       renderSettings();
       if (key) await testKey(); else toast('Saved', 'success');
     }
+    if (kind === 'calendar') {
+      const btn = form.querySelector('button[type="submit"]');
+      btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Connecting…';
+      try {
+        const r = await api('/api/calendars', { method: 'POST', body: { url: form.url.value, name: form.elements.namedItem('name').value } });
+        await loadAll(); emit(); emit('settings');
+        const x = r.result;
+        toast(`Connected: ${x.added} events added${x.duplicates ? `, ${x.duplicates} you already had` : ''}`, 'success', 5000);
+        renderSettings();
+      } catch (err) { toast(err.message, 'error', 7000); btn.disabled = false; btn.textContent = 'Connect calendar'; }
+      return;
+    }
     if (kind === 'passcode') {
       const code = form.passcode.value.trim();
       if (code.length < 6) return toast('Use at least 6 characters.', 'error');
@@ -789,6 +867,11 @@ function onChange(e) {
   if (e.target.dataset.n) {
     const k = e.target.dataset.n;
     setNotify({ [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value }, 'Saved');
+    return;
+  }
+  if (e.target.dataset.calremind) {
+    calendarAction(e.target.dataset.calremind, { remind: e.target.checked },
+      e.target.checked ? 'Reminders on for this calendar' : 'Reminders off for this calendar');
     return;
   }
   if (e.target.dataset.sys) { setSystem({ [e.target.dataset.sys]: e.target.checked }); return; }
@@ -868,6 +951,21 @@ async function onClick(e) {
       if (await confirmDialog("Stop Daybook? Your phone, Canvas syncing and reminders won't work until it's started again.", 'Stop')) {
         await api('/api/quit', { method: 'POST', body: {} });
         showStopped('Daybook is stopped');
+      }
+    }
+    const calId = e.target.closest('[data-cal]')?.dataset.cal;
+    if (a === 'cal-sync') {
+      const btn = e.target.closest('button'); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Syncing…';
+      await calendarAction(calId, { sync: true }, (x) => `Synced: ${x.added} new, ${x.updated} updated${x.removed ? `, ${x.removed} removed` : ''}`);
+    }
+    if (a === 'cal-rename') {
+      const cur = (state.settings.calendars || []).find((c) => c.id === calId);
+      const name = prompt('Name for this calendar (shown as the category on its events):', cur?.name || '');
+      if (name && name.trim()) await calendarAction(calId, { name: name.trim() }, 'Renamed');
+    }
+    if (a === 'cal-remove') {
+      if (await confirmDialog('Remove this calendar? Its events are taken out of Daybook (except ones you added work sessions to). Nothing changes in the calendar itself.', 'Remove')) {
+        await calendarAction(calId, { remove: true }, (x) => `Removed (${x.removed} events taken out)`);
       }
     }
     if (a === 'share-on') await setShare({ enabled: true }, 'Share link ready. Scan the code with your iPhone.');
