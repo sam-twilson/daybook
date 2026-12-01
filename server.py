@@ -78,6 +78,9 @@ except ImportError:
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 DATA = Path(os.environ.get("DAYBOOK_DATA") or ROOT / "data")
+# Only the copy using the real data folder sends phone notifications. A test copy (DAYBOOK_DATA set elsewhere)
+# would otherwise send its own duplicates. DAYBOOK_ALLOW_NOTIFY=1 overrides this.
+REAL_DATA = DATA.resolve() == (ROOT / "data").resolve() or os.environ.get("DAYBOOK_ALLOW_NOTIFY") == "1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DAYBOOK_PORT", "8765"))
 MAX_BODY = 60 * 1024 * 1024  # 60 MB (base64 attachments)
@@ -2154,6 +2157,8 @@ def notify_tick(now=None, send=None):
     s = get_settings()
     if not s.get("notify_enabled") or not s.get("notify_topic"):
         return []
+    if send is None and not REAL_DATA:
+        return []  # a test copy of Daybook (other data folder) must never send to your phone
     now = now or datetime.now()
     send = send or (lambda t, m, p: ntfy_send(t, m, p, click=open_url(), settings=s))
     day, hhmm, now_m = now.date().isoformat(), now.strftime("%H:%M"), now.hour * 60 + now.minute
